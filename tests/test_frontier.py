@@ -1,6 +1,8 @@
 """Offline tests for staging and external baseline adapters."""
 
 import importlib.util
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,16 +13,108 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
+from frontier import workspace
+from frontier.dinomaly2 import __main__ as dinomaly2
 from frontier.native import robis_merge, run_patchcore
 from frontier.patch_upstream import patch_model
 from frontier.pq import author_quantizer, save_pq, scorer
 from frontier.workspace import HOME, load_stage, prepare, save_score
+from study.compare import reference_provenance
 from study.protocol import PROTOTYPE_SEARCH
-from study.trace import write_json
+from study.trace import read_json, write_json
 from test_study import write_fixture
 
 
 class FrontierChecks(unittest.TestCase):
+    def test_dinomaly2_cli_smoke_with_official_weights(self):
+        weights = os.environ.get("DINOMALY2_TEST_WEIGHTS")
+        if not weights:
+            self.skipTest("set DINOMALY2_TEST_WEIGHTS to the official DINOv2 ViT-B/14-reg4 file")
+        self.assertTrue(Path(weights).is_file(), f"Dinomaly2 test weights are missing: {weights}")
+        self.assertTrue((HOME / "upstream" / dinomaly2.MODEL / ".git").exists(),
+                        "Prefetch the pinned Dinomaly2 checkout before the offline CLI test.")
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            raw, study, stage, work, out = [root / name for name in ("data", "study", "stage", "work", "out")]
+            write_fixture(raw, "visa", "candle")
+            write_json(study / "lock.json", {"lock_sha256": "fixture"})
+            with patch.object(workspace, "locked_choices"):
+                prepare(raw, stage, study, "visa", "prototype", ["candle"])
+            result = subprocess.run(
+                [sys.executable, "-m", "frontier.dinomaly2", "--stage", str(stage), "--work", str(work),
+                 "--out", str(out), "--weights", str(Path(weights).resolve()), "--seed", "13",
+                 "--category", "candle", "--device", "cpu", "--batch-size", "2", "--smoke"],
+                cwd=HOME.parent, capture_output=True, text=True, timeout=180,
+                env={**os.environ, "OMP_NUM_THREADS": "4", "MKL_NUM_THREADS": "4"},
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("2/2 updates", result.stdout)
+            self.assertTrue((work / "models/candle/dinomaly2_b.pth").is_file())
+            self.assertEqual(read_json(out / "run.json")["weights_sha256"], dinomaly2.WEIGHTS_SHA256)
+            self.assertFalse((out / "provenance.json").exists())
+            roles = load_stage(stage)["entries"]["candle"]
+            self.assertEqual(len(list(out.rglob("*.npy"))), len(roles["calibration"]) + len(roles["test"]))
+            for row in roles["calibration"] + roles["test"]:
+                score = np.load((out / row["id"]).with_suffix(".npy"), allow_pickle=False)
+                self.assertEqual(score.shape, tuple(row["shape"]))
+                self.assertEqual(score.dtype, np.float32)
+                self.assertTrue(np.isfinite(score).all())
+                self.assertGreater(score.max(), score.min())
+
+    def test_dinomaly2_fits_only_build_and_receipts_exclude_smoke(self):
+        from torch import nn
+
+        class Model(nn.Module):
+            def __init__(self, encoder):
+                super().__init__()
+                self.encoder = encoder
+                self.bottleneck = nn.Linear(2, 2)
+                self.decoder = nn.Linear(2, 2)
+
+        def export_maps(model, stage_dir, rows, transform, batch_size, device, out):
+            self.assertEqual(rows, [*roles["calibration"], *roles["test"]])
+            for row in rows:
+                save_score(out, row, np.zeros((2, 3), dtype=np.float32))
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            raw, study, target = [root / sub for sub in ("data", "study", "stage")]
+            write_fixture(raw, "visa", "candle")
+            write_json(study / "lock.json", {"lock_sha256": "fixture"})
+            with patch.object(workspace, "locked_choices"):
+                prepare(raw, target, study, "visa", "prototype", ["candle"])
+            stage = load_stage(target)
+            roles = stage["entries"]["candle"]
+            expected = {"phase": "visa", "suite": "prototype", "seed": 13, "lock_sha256": "fixture"}
+            inputs = {role: [(row["id"], row["sha256"]) for row in rows] for role, rows in roles.items()}
+            with (
+                patch.dict(workspace.SOURCES, {dinomaly2.MODEL: (dinomaly2.UPSTREAM, dinomaly2.REVISION)}),
+                patch.object(dinomaly2, "load_encoder", return_value=nn.Identity()),
+                patch.object(dinomaly2, "make_model", side_effect=Model),
+                patch.object(dinomaly2, "prepare_image_transform"),
+                patch.object(dinomaly2, "fit") as fit,
+                patch.object(dinomaly2, "export_maps", side_effect=export_maps),
+            ):
+                for name, smoke in (("smoke", True), ("official", False)):
+                    args = SimpleNamespace(stage=target, work=root / name / "work", out=root / name / "out",
+                                           weights=root / "weights", batch_size=2, seed=13, smoke=smoke)
+                    fit.reset_mock()
+                    dinomaly2.run(args, stage, ["candle"], "cpu", {**expected, "smoke": smoke})
+                    fit.assert_called_once()
+                    self.assertEqual(fit.call_args.args[1].rows, roles["build"])
+                    if smoke:
+                        self.assertEqual(fit.call_args.args[-1], 2)
+                        with self.assertRaisesRegex(ValueError, "version 2 export receipt"):
+                            reference_provenance(args.out, "candle", inputs, "native", expected, 256 * 1024)
+                        continue
+                    result = reference_provenance(args.out, "candle", inputs, "native", expected, 256 * 1024)
+                    self.assertTrue(result["declared_same_build_ids"])
+                    self.assertGreater(result["reference_artifact_bytes"], 0)
+                    fit.reset_mock()
+                    dinomaly2.run(args, stage, ["candle"], "cpu", {**expected, "smoke": smoke})
+                    fit.assert_not_called()
+
     def test_both_datasets_stage_without_ground_truth_or_fit_leakage(self):
         for phase, category in (
             ("holdout", "capsule"), ("external", "can"), ("visa", "candle"), ("ksdd2", "surface")

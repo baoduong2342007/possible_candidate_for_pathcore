@@ -4,14 +4,14 @@
 
 **Câu hỏi nghiên cứu 2 (Hiệu quả của mô hình đề xuất `PCA → e-means → coreset`).** Dưới cùng tổng trần byte thực (tính cả tham số PCA và metadata), việc kết hợp `WRN50-2 + DINOv2-S/14` (`fusion`) → chiếu `PCA` → gom cụm `e-means` → chọn coreset giảm trọng số các tâm cô lập chỉ có 1 ảnh chuẩn hỗ trợ (`emeans_soft`) → lượng tử hóa `INT8` có giữ được định vị lỗi nhỏ tốt hơn `pca_greedy` trực tiếp không, và vai trò riêng của từng thành phần (`2^2 − 1` tổ hợp backbone, PCA, gom cụm, lọc lặp lại theo ảnh, lượng tử `FP16/INT8/INT4`) là gì?
 
-Gói `study/` tổ chức quy trình khóa trước từ `dev` (8 nhóm MVTec AD) rồi kiểm chứng độc lập trên 4 tập giữ lại: `holdout` (7 nhóm MVTec AD), `external` (8 nhóm MVTec AD 2 `test_public`), `visa` (12 nhóm VisA) và `ksdd2` (1 miền bề mặt KolektorSDD2). `centroid+coreset/` chứa ứng viên gốc của repo; `frontier/` chứa adapter chấm đối thủ ngoài (`PatchCore` full-frame, `FAISS PQ` cùng trần, `SuperADD`, `ISVL++`, `RoBiS`). Trạng thái hiện tại là **giao thức v2 đã được kiểm bằng test offline. Benchmark ảnh thật trên GPU đang chờ chạy**.
+Gói `study/` khóa cấu hình từ `dev` (8 nhóm MVTec AD) rồi kiểm chứng trên bốn pha giữ lại gồm `holdout` (7 nhóm MVTec AD), `external` (8 nhóm MVTec AD 2 `test_public`), `visa` (12 nhóm VisA) và `ksdd2` (1 miền bề mặt KolektorSDD2). `centroid+coreset/` chứa ứng viên gốc của repo. `frontier/` chứa adapter chấm đối chứng ngoài, gồm Dinomaly2-B single-class trên VisA. Giao thức v2 đã được kiểm bằng test offline. Benchmark ảnh thật trên GPU đang chờ chạy.
 
 - [Thiết kế thí nghiệm, đối chứng, tiêu chí kết luận và hình cần báo cáo](docs/protocol.md)
 - [Giải thích chi tiết toàn bộ độ đo chất lượng, bộ nhớ và tốc độ](docs/metrics.md)
 - [Đối chiếu tài liệu gốc và vai trò từng paper](docs/evidence.md)
 - [Ứng viên PCA → e-means → coreset và thiết kế ablation](docs/prototype.md)
 - [Quét PCA, kiểu lưu và coreset theo ngân sách](docs/prototype.md#tìm-cấu-hình-theo-từng-ngân-sách)
-- [Setup mã gốc và chấm đối thủ ngoài (`PatchCore`, `PQ`, `SuperADD`, `RoBiS`, `ISVL++`)](frontier/README.md)
+- [Setup và chấm đối chứng ngoài](frontier/README.md)
 
 ## Bộ dữ liệu và cách chia mẫu
 
@@ -49,7 +49,7 @@ Mọi pha đều kiểm tra mã băm SHA-256 nội dung để đảm bảo khôn
   - `prototype` (`45` cấu hình trên `dev`/`holdout` ở `64, 128, 256, 512 KiB`, gồm đủ 2^2 − 1 backbone `cnn`/`vit`/`fusion` ở cả 4 trần và ablation chọn cụm ở `256 KiB`; `14` cấu hình trên `external`/`visa`/`ksdd2`).
   - `prototype-search` (`149` cấu hình trên `dev` ở `64, 128, 256, 512 KiB`, quét lưới hữu hạn từ PCA `0/16/32/64/128` và `FP32/FP16/INT8/INT4` — đủ cả 4 kiểu lưu tại mốc `256 KiB` — cùng 2^2 − 1 backbone ở cả 4 trần và `expansion ∈ {2, 4, 8}` tại `128 KiB`), khóa các vai trò (`winner`, `greedy`, `clustered`, `matched_greedy` — tối đa 3 cấu hình nén phân biệt mỗi trần) cùng các `full FP32` liên quan để xác nhận trên các pha giữ lại.
 - **Khóa giao thức (`lock.json`):** `python -m study lock` kiểm toàn vẹn tệp, SHA-256 mã nguồn (`implementation_digest`) và kết quả `dev`; các pha `holdout`, `external`, `visa`, `ksdd2` chỉ chạy khi khớp khóa.
-- **Đối thủ ngoài ([frontier/](frontier/README.md) & [study/compare.py](study/compare.py)):** Chấm trên cùng `calibration`, `test` và mask gốc: `pq` (MoViAD `ProductQuantizer`, `SUBSPACES = 8`, FAISS PQ ADC 1-NN, hạch toán index + PCA `<= budget`), `patchcore` (`patchcore-inspection` 1024D WRN50-2 `ApproximateGreedyCoresetSampler`), `superadd` (DINOv3 ViT-H+), `robis` (DINOv2-reg ViT-B/14) và `isvlpp` (DINOv3 ViT-H+ checkpoint AD 2).
+- Chấm đối chứng ngoài trên cùng `calibration`, `test` và mask gốc. FAISS PQ (MoViAD `ProductQuantizer`, 8 subspaces, FAISS PQ ADC 1-NN) tính cả index và PCA vào trần. Đối chứng chất lượng hệ thống gồm PatchCore full-frame, SuperADD, RoBiS, ISVL++ trên AD 2 và Dinomaly2-B single-class trên VisA. [Lệnh chạy và ma trận theo tập](frontier/README.md)
 - **Quy tắc kết luận (`decision.json`):** Hiệu chuẩn ngưỡng `1%` FPR trên `calibration`; `small_pro` tính trên thành phần liên thông 8 hướng diện tích `<= 0,1%` ảnh gốc; đạt trần khi `artifact_bytes <= budget`, `>= 5` nhóm ghép cặp, `full small_pro >= 20%`, cận dưới bootstrap 50.000 mẫu cấp nhóm (Bonferroni `0,05/4`) của cả `small_pro` và `small_aupro` `>= -3` điểm phần trăm so với **cả `cnn__full__fp32` lẫn `full FP32` cùng backbone**, và `normal_fpr <= 2%` (tăng `<= +1` điểm phần trăm). Gate small-AUPRO dùng delta bảo thủ từ cận histogram.
 
 ## Cài đặt trên máy chạy

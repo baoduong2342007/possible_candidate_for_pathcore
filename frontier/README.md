@@ -1,18 +1,19 @@
 # Đối thủ bên ngoài cho bài đo nén bank
 
-Thư mục này chứa adapter, nguồn gốc mã và lệnh chạy. `upstream/` là các checkout ghim commit trong [sources.json](sources.json). `work/` chứa dữ liệu staging và sản phẩm trung gian. `exports/` chứa score map và tệp mô hình cần tính byte. Ba thư mục này được Git bỏ qua.
+Thư mục này chứa adapter, nguồn gốc mã và lệnh chạy. `upstream/` là các checkout ghim commit trong [sources.json](sources.json) và trong adapter Dinomaly2. `work/` chứa dữ liệu staging và sản phẩm trung gian. `exports/` chứa score map và tệp mô hình cần tính byte. Ba thư mục này được Git bỏ qua.
 
-## Ma trận trên hai bộ dữ liệu
+## Ma trận đối chứng
 
-| Đối thủ | MVTec AD, holdout | MVTec AD 2, public | VisA / KSDD2 | Kiểu đối chiếu |
-| --- | --- | --- | --- | --- |
-| SuperADD | Dựng bank lại trên ảnh chuẩn của holdout, các seed 13/37/73 | Bank tác giả cố định hoặc dựng lại theo seed | Dựng lại theo seed | Chất lượng hệ thống |
-| RoBiS | Fit lại trên ảnh chuẩn của holdout, các seed 13/37/73 | Checkpoint tác giả cố định hoặc fit lại theo seed | Fit lại theo seed | Chất lượng hệ thống |
-| ISVL++ | — | Checkpoint tác giả cố định | — | Chất lượng hệ thống |
-| PatchCore full-frame | Dựng lại theo seed (`patchcore`) | Dựng lại theo seed (`patchcore`) | Dựng lại theo seed (`patchcore`) | Mã `patchcore-inspection` 1024D, resize toàn khung |
-| FAISS PQ cùng trần | Dựng theo từng seed | Dựng theo từng seed | Dựng theo từng seed | Cùng trần byte, cùng ảnh build, backbone và PCA của ứng viên đã khóa |
+| Đối thủ | MVTec AD, holdout | MVTec AD 2, public | VisA | KSDD2 | Kiểu đối chiếu |
+| --- | --- | --- | --- | --- | --- |
+| SuperADD | Dựng lại theo seed | Bank tác giả hoặc dựng lại theo seed | Dựng lại theo seed | Dựng lại theo seed | Chất lượng hệ thống |
+| RoBiS | Fit lại theo seed | Checkpoint tác giả hoặc fit lại theo seed | Fit lại theo seed | Fit lại theo seed | Chất lượng hệ thống |
+| ISVL++ | — | Checkpoint tác giả cố định | — | — | Chất lượng hệ thống |
+| Dinomaly2-B single-class | — | — | Fit riêng từng nhóm theo seed | — | Chất lượng hệ thống |
+| PatchCore full-frame | Dựng lại theo seed | Dựng lại theo seed | Dựng lại theo seed | Dựng lại theo seed | Mã `patchcore-inspection` 1024D, resize toàn khung |
+| FAISS PQ cùng trần | Dựng theo seed | Dựng theo seed | Dựng theo seed | Dựng theo seed | Cùng trần byte, ảnh build, backbone và PCA của ứng viên đã khóa |
 
-Đối thủ ở cột AD 1 và AD 2 nhận đúng nhóm giữ lại của giao thức. Cấu hình đối thủ cần chốt trước khi chấm các mask này. Hai mô hình dựng lại dùng chính xác danh sách ảnh build của nghiên cứu. Bản checkpoint/bank tác giả được ghi là `fixed`, với phạm vi fit của lần công bố. Toàn bộ mô hình dùng cùng ảnh calibration và cùng ảnh test để chấm. Mỗi mô hình nhận một ngưỡng từ ảnh chuẩn ở FPR mục tiêu 1%. Kết quả gồm PRO, AU-PRO@5%, FPR và các tầng **overall / small / medium / large**.
+Đối thủ nhận đúng nhóm và danh sách ảnh `build` của pha tương ứng khi fit lại, với các seed 13, 37 và 73. Chốt cấu hình trước khi chấm mask test. Bản checkpoint/bank tác giả được ghi là `fixed`, với phạm vi fit của lần công bố. Toàn bộ mô hình dùng cùng ảnh calibration và cùng ảnh test để chấm. Mỗi mô hình nhận một ngưỡng từ ảnh chuẩn ở FPR mục tiêu 1%. Kết quả gồm PRO, AU-PRO@5%, FPR và các tầng **overall / small / medium / large**.
 
 ## 1. Setup nguồn và staging
 
@@ -78,7 +79,43 @@ done
 python -m study.compare --study-out results/bank-prototype-search --phase external --budget-kib 256 --data data/mvtec_ad2 --maps frontier/exports/patchcore-ad2 --reference PatchCore-full-frame --reference-mode seeded --out results/frontier/ad2-patchcore
 ```
 
-### PQ cùng trần byte trên cả hai bộ
+### VisA với Dinomaly2-B single-class
+
+Dùng suite `prototype` đã khóa và đầu ra ứng viên VisA ở 256 KiB. Adapter lấy mã Dinomaly2 tại commit đã ghim ở lần gọi đầu. Cài phần phụ thuộc vào môi trường nghiên cứu có sẵn PyTorch và torchvision. Tải trọng số encoder DINOv2 ViT-B/14-reg4 để dùng chung cho cả 12 nhóm và ba seed. Adapter kiểm SHA-256 của file. [Trọng số chính thức của Meta](https://dl.fbaipublicfiles.com/dinov2/dinov2_vitb14/dinov2_vitb14_reg4_pretrain.pth)
+
+```bash
+python -m pip install -r frontier/dinomaly2/requirements.txt
+python -m frontier.workspace prepare --study-out results/bank-prototype --suite prototype --phase visa --data data/visa --stage frontier/work/visa-fixed
+python -m frontier.dinomaly2 --stage frontier/work/visa-fixed --weights /weights/dinov2_vitb14_reg4_pretrain.pth --seed 13 --category candle --smoke --batch-size 2 --work frontier/work/visa-dinomaly2-smoke --out frontier/exports/visa-dinomaly2-smoke
+```
+
+Lượt thử `--smoke` fit hai bước và chỉ kiểm pipeline. Chạy lệnh trong thư mục riêng như ví dụ. Lượt đầy đủ dùng GPU mặc định, mỗi nhóm một mô hình. Nếu cần giảm batch để vừa GPU, kiểm tra trong lượt thử rồi cố định cùng một batch size cho cả ba seed.
+
+Nếu máy GPU chạy offline, chuẩn bị môi trường và trọng số trước khi ngắt mạng. Với thư mục Dinomaly2 chưa có checkout, tải commit bằng các lệnh Git sau trên máy có mạng, rồi mang cả thư mục `frontier/upstream/dinomaly2` kèm `.git` sang máy GPU. Lệnh `frontier.workspace fetch` tải các nguồn trong `sources.json`. Dinomaly2 ghim commit trong adapter để giữ tương thích với các khóa v2.
+
+```bash
+git init frontier/upstream/dinomaly2
+git -C frontier/upstream/dinomaly2 fetch --depth=1 https://github.com/guojiajeremy/Dinomaly2.git d03187ac76e167e81d4711dc0c4ae3bb0c8f5c17
+git -C frontier/upstream/dinomaly2 checkout --detach FETCH_HEAD
+```
+
+```bash
+for seed in 13 37 73; do
+  python -m frontier.dinomaly2 --stage frontier/work/visa-fixed --weights /weights/dinov2_vitb14_reg4_pretrain.pth --seed "$seed" --work "frontier/work/visa-dinomaly2/$seed" --out "frontier/exports/visa-dinomaly2/$seed"
+done
+
+python -m study.compare --study-out results/bank-prototype --suite prototype --phase visa --budget-kib 256 --data data/visa --maps frontier/exports/visa-dinomaly2 --reference Dinomaly2-B-single-class --reference-mode seeded --comparison native --out results/frontier/visa-dinomaly2
+```
+
+Trên PowerShell, chạy lệnh `python -m frontier.dinomaly2` trong vòng `foreach ($seed in 13,37,73) { ... }`. Khi chạy lại cùng cấu hình và đường dẫn, adapter dùng lại checkpoint đã hoàn tất và kiểm hash trước khi xuất map. Mỗi seed có thư mục riêng.
+
+Ví dụ dùng khóa của suite `prototype`. Nếu so với ứng viên của suite `prototype-search`, dùng `--suite prototype-search` khi staging và chấm, trỏ `--study-out` vào thư mục có khóa tương ứng, và tạo mới các thư mục stage, work và export.
+
+Mỗi mô hình fit chỉ từ ảnh bình thường `build` của nhóm đó. Adapter dùng kiến trúc B, loss và bộ tối ưu của tác giả, với khoảng 74 lượt lấy mẫu trên mỗi ảnh build tính từ lịch VisA của bài. Lịch học tăng dần trong 100 bước đầu và giảm cosine tới 0,1 lần learning rate ban đầu. Toàn khung được resize về 392 × 392 để giữ tọa độ tới mask gốc. Adapter chỉ xuất map liên tục từ checkpoint cuối cho `calibration` và `test`. Phần đánh giá dùng chung mask gốc, FPR calibration mục tiêu 1% và chỉ số theo kích thước vùng. Receipt ghi commit nguồn, hash adapter, ảnh đã dùng, seed, thông tin môi trường và hash các tệp. Byte đếm trong `reference_artifact_bytes` là checkpoint bottleneck và decoder của từng nhóm. Hash và byte của encoder dùng chung nằm trong receipt.
+
+Đưa Dinomaly2-B vào bảng chất lượng hệ thống trên VisA và giữ greedy, FAISS PQ trong các so sánh cùng trần. Khi trích điểm ở Bảng 9, ghi rõ nguồn là công bố gốc với split huấn luyện, kích thước đầu vào và bộ chỉ số riêng. [Bài báo, Bảng 9](https://arxiv.org/html/2510.17611#S4.T9) · [Mã tác giả đã ghim](https://github.com/guojiajeremy/Dinomaly2/tree/d03187ac76e167e81d4711dc0c4ae3bb0c8f5c17)
+
+### PQ cùng trần byte
 
 Chạy sau khi đã có kết quả ứng viên đã khóa ở pha tương ứng. Ví dụ chọn trước mốc 256 KiB và dùng cùng `--device` và `--batch-size` như lượt ứng viên. Adapter giữ encoder, ảnh build và PCA của ứng viên, chọn patch bằng greedy, rồi dùng FAISS PQ asymmetric distance để tìm 1-NN. Bit depth được chọn từ 8 xuống 4 theo chi phí index và điều kiện fit. Index FAISS và PCA đều tính vào trần.
 
@@ -107,4 +144,6 @@ Dùng `--phase holdout --data data/mvtec_ad --reference-mode seeded` cho bản S
 
 ## Kiểm tra trước khi chạy cả bộ
 
-`python -m unittest discover -s tests -v` kiểm hai kiểu thư mục MVTec bằng dữ liệu tổng hợp, hình học ghép tile RoBiS, map native và dung lượng index khi dùng codec PQ thật. Chọn một nhóm mỗi bộ để xác minh adapter trên GPU trước khi chạy toàn bộ. Benchmark trên ảnh MVTec thật cần dữ liệu, trọng số và GPU riêng.
+`python -m unittest discover -s tests -v` kiểm staging bằng dữ liệu tổng hợp, hình học ghép tile RoBiS, map native, dung lượng index PQ và ranh giới fit cùng receipt của Dinomaly2. Chọn một nhóm mỗi bộ để xác minh adapter trên GPU trước khi chạy toàn bộ. Benchmark trên ảnh thật cần dữ liệu, trọng số và GPU.
+
+Để chạy thêm test tích hợp Dinomaly2 trên CPU, dùng môi trường đã cài phụ thuộc ở trên và checkout đã ghim. Test gọi CLI trên ảnh tổng hợp với trọng số Meta thật, fit hai bước và kiểm các map ở kích thước gốc. Đặt `DINOMALY2_TEST_WEIGHTS` trên dòng riêng bằng `export DINOMALY2_TEST_WEIGHTS=/weights/dinov2_vitb14_reg4_pretrain.pth` hoặc trên PowerShell bằng `$env:DINOMALY2_TEST_WEIGHTS='C:/weights/dinov2_vitb14_reg4_pretrain.pth'`. Sau đó chạy `python -m unittest discover -s tests -p test_frontier.py -k dinomaly2 -v`.
