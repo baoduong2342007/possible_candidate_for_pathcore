@@ -26,7 +26,7 @@ _ENCODINGS = ("fp32", "fp16", "int8", "int4")
 _SELECTORS = ("full", "random", "greedy", "centroid")
 _FLOAT_DTYPES = {"fp32": np.dtype("<f4"), "fp16": np.dtype("<f2")}
 _QUANT_LEVELS = {"int8": 127, "int4": 7}
-_CANDIDATE_LIMIT = 16_384
+_CANDIDATE_LIMIT = 32_768
 _PROJECTION_DIM = 16
 _BANK_BLOCK = 4_096
 _QUERY_BLOCK = 512
@@ -38,6 +38,12 @@ def _byte_layout(encoding: str, dim: int) -> tuple[int, int]:
     if encoding in _FLOAT_DTYPES:
         return _HEADER.size, dim * _FLOAT_DTYPES[encoding].itemsize
     return _HEADER.size + 4 * dim, dim if encoding == "int8" else (dim + 1) // 2
+
+
+def row_capacity(encoding: str, dim: int, budget: int) -> int:
+    """Rows that fit after accounting for the format header and all scales."""
+    overhead, row_bytes = _byte_layout(encoding, dim)
+    return max(0, (operator.index(budget) - overhead) // row_bytes)
 
 
 @dataclass(frozen=True)
@@ -280,22 +286,33 @@ def _candidate_projection(candidates: np.ndarray, rng: np.random.Generator) -> n
     return candidates @ projection
 
 
-def _greedy_indices(projected: np.ndarray, count: int) -> np.ndarray:
+def _greedy_indices(projected: np.ndarray, count: int, weights=None) -> np.ndarray:
     """Farthest-first traversal starting from the pool point farthest from its mean."""
     chosen = np.empty(count, dtype=np.intp)
     distances = np.full(len(projected), np.inf, dtype=projected.dtype)
     residual = np.empty_like(projected)
     np.subtract(projected, projected.mean(axis=0), out=residual)
-    chosen[0] = np.einsum("ij,ij->i", residual, residual).argmax()
+    start = np.einsum("ij,ij->i", residual, residual)
+    if weights is not None:
+        weights = np.square(weights)
+        start *= weights
+    chosen[0] = start.argmax()
     distances[chosen[0]] = -np.inf
     for index in range(1, count):
         np.subtract(projected, projected[chosen[index - 1]], out=residual)
         squared = np.einsum("ij,ij->i", residual, residual)
         np.minimum(distances, squared, out=distances)
-        choice = distances.argmax()
+        choice = (distances if weights is None else distances * weights).argmax()
         chosen[index] = choice
         distances[choice] = -np.inf
     return chosen
+
+
+def greedy_order(vectors, count, seed, weights=None):
+    """Select indices on the supplied pool using the standard seeded projection."""
+    if not 1 <= count <= len(vectors):
+        raise ValueError("Coreset size must lie between one and the candidate pool size")
+    return _greedy_indices(_candidate_projection(vectors, np.random.default_rng(seed)), count, weights)
 
 
 def _centroid_vectors(candidates: np.ndarray, projected: np.ndarray, count: int) -> np.ndarray:
@@ -406,7 +423,7 @@ def fit_bank(
     optional row limit. The full selector always requires room for every row.
     Selection depends on count and seed, never on encoding. Random and greedy
     orders are nested across counts. Greedy and centroid use the same seeded
-    candidate pool of at most 16,384 rows and a signed random projection to
+    candidate pool of at most 32,768 rows and a signed random projection to
     16 dimensions when input dimension exceeds 16. Above the candidate cap,
     both append distinct random rows outside that pool. Centroid rows are
     means in the original embedding space, with singleton leaves yielding
@@ -425,8 +442,7 @@ def fit_bank(
             raise ValueError("row_limit must be positive")
         count = min(count, operator.index(row_limit))
     if budget is not None:
-        overhead, row_bytes = _byte_layout(encoding, dim)
-        count = min(count, (operator.index(budget) - overhead) // row_bytes)
+        count = min(count, row_capacity(encoding, dim, budget))
     if count < 1:
         raise ValueError("Byte budget cannot hold even one row with the required metadata")
     if selector == "full" and count != len(rows):

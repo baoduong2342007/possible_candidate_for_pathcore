@@ -1,5 +1,6 @@
 """Checks for serialization, metric definitions, and runner/lock integration."""
 
+import csv
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,10 +11,11 @@ from PIL import Image
 
 from study.__main__ import locked_choices, valid_records
 from study.bank import Bank, fit_bank
-from study.metrics import calibrate, evaluate
-from study.protocol import GRID, Variant
-from study.report import report
-from study.runner import run_category
+from study.data import normal_splits, test_split
+from study.metrics import calibrate, calibration, evaluate
+from study.protocol import BUDGETS, CATEGORIES, GRID, Variant
+from study.report import _decision, report
+from study.runner import NativeMaps, run_category
 
 
 class FeatureFixture:
@@ -26,6 +28,48 @@ class FeatureFixture:
 
 
 def write_fixture(root, phase, category):
+    mask = np.zeros((40, 50), np.uint8)
+    mask[5, 9] = 255
+    mask[6, 10] = 255
+    if phase == "visa":
+        csv_path = root / "split_csv" / "1cls.csv"
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        rows = []
+        for index in range(6):
+            rel = f"{category}/Data/Images/Normal/{index:04d}.png"
+            write_image(root / rel, index)
+            rows.append((category, "train", "normal", rel, ""))
+        normal_test = f"{category}/Data/Images/Normal/test_0000.png"
+        bad_test = f"{category}/Data/Images/Anomaly/0000.png"
+        bad_mask = f"{category}/Data/Masks/Anomaly/0000.png"
+        write_image(root / normal_test, 20)
+        write_image(root / bad_test, 21)
+        write_image(root / bad_mask, mask)
+        rows.append((category, "test", "normal", normal_test, ""))
+        rows.append((category, "test", "anomaly", bad_test, bad_mask))
+        exists = csv_path.is_file()
+        with csv_path.open("a" if exists else "w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            if not exists:
+                writer.writerow(["object", "split", "label", "image", "mask"])
+            writer.writerows(rows)
+        return
+    if phase == "ksdd2":
+        for index in range(6):
+            write_image(root / "train" / f"{index:03d}.png", index)
+            write_image(root / "train" / f"{index:03d}_GT.png", 0)
+        # Positive training samples must be ignored by normal_splits.
+        for index in range(6, 8):
+            write_image(root / "train" / f"{index:03d}.png", index + 30)
+            write_image(root / "train" / f"{index:03d}_GT.png", mask)
+        write_image(root / "train" / "006 (copy).png", 36)
+        write_image(root / "train" / "006_GT (copy).png", mask)
+        write_image(root / "test" / "000.png", 20)
+        write_image(root / "test" / "000_GT.png", 0)
+        write_image(root / "test" / "001.png", 21)
+        write_image(root / "test" / "001_GT.png", mask)
+        return
+
     base = root / category
     for index in range(6):
         write_image(base / "train" / "good" / f"{index:03d}.png", index)
@@ -41,9 +85,6 @@ def write_fixture(root, phase, category):
         bad = "scratch"
     write_image(test / "good" / "000.png", 20)
     write_image(test / bad / "000.png", 21)
-    mask = np.zeros((40, 50), np.uint8)
-    mask[5, 9] = 255
-    mask[6, 10] = 255
     write_image(gt / bad / "000_mask.png", mask)
 
 
@@ -84,6 +125,18 @@ class StudyChecks(unittest.TestCase):
         self.assertEqual(len(components), 1)
         self.assertEqual(components[0]["area"], 2)
 
+    def test_calibration_uses_exact_native_pixel_order_on_repeated_columns(self):
+        grid = np.zeros((GRID, GRID), np.float32)
+        grid[:, 2] = 1
+        native = NativeMaps([grid], [(1024, 2048)])
+        values = native[0].ravel()
+        kth = values.size - int(values.size * .01) - 1
+        threshold, achieved = calibration(native)
+        self.assertEqual(threshold, np.partition(values, kth)[kth])
+        self.assertEqual(achieved, np.mean(values > threshold))
+        self.assertLessEqual(achieved, .01)
+        self.assertGreater(achieved, .008)
+
     def test_external_layout_and_two_seed_runner_report(self):
         specs = [Variant("cnn", "full", "fp32"), Variant("cnn", "random", "fp16", 32768)]
         with tempfile.TemporaryDirectory() as directory:
@@ -98,6 +151,8 @@ class StudyChecks(unittest.TestCase):
             full = records["can", 13, "cnn__full__fp32"]
             self.assertEqual(full["bank_file"], records["can", 37, "cnn__full__fp32"]["bank_file"])
             self.assertEqual(full["metrics"]["n_small_components"], 1)
+            self.assertGreater(full["runtime_memory"]["bank_decoded_fp32_bytes"], 0)
+            self.assertIsNotNone(full["runtime_memory"]["process_peak_rss_bytes"])
             directory = report(out, "external", records=records)
             self.assertTrue((directory / "small_pro_by_budget.png").is_file())
             self.assertTrue((directory / "decision.json").is_file())
@@ -108,10 +163,209 @@ class StudyChecks(unittest.TestCase):
                   self.assertRaisesRegex(ValueError, "size or digest")):
                 valid_records(out, "external", "locked", "fixture-code", verify_files=True)
 
+    def test_resume_repairs_missing_maps_and_verify_rejects_mixed_runtime(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            data, out = root / "data", root / "results"
+            write_fixture(data, "external", "can")
+            full = Variant("cnn", "full", "fp32")
+            env = {"device": "cpu", "batch_size": 1}
+            run_category(data, out, "external", "can", (13,), [full], "fixture", FeatureFixture(), env)
+            maps = out / "external" / "can" / "13" / f"{full.name}.maps.npz"
+            maps.unlink()
+            run_category(data, out, "external", "can", (13,), [full], "fixture", FeatureFixture(), env)
+            self.assertTrue(maps.is_file())
+            run_category(data, out, "external", "can", (37,), [full], "fixture",
+                         FeatureFixture(), {**env, "batch_size": 2})
+            with patch("study.__main__.expected", return_value={("can", s, full.name): full for s in (13, 37)}):
+                with self.assertRaisesRegex(ValueError, "different runtime"):
+                    valid_records(out, "external", "locked", "fixture", verify_files=True)
+
     def test_holdout_requires_lock(self):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaisesRegex(ValueError, "Freeze"):
                 locked_choices(Path(directory), "fixture-code")
+
+    def test_legacy_uses_disjoint_internal_probe_from_same_build_pool(self):
+        specs = [Variant("cnn", "full", "fp32"), Variant("cnn", "supported_tail", "fp16", 65536)]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "raw"
+            out = Path(directory) / "results"
+            write_fixture(root, "holdout", "capsule")
+            run_category(root, out, "holdout", "capsule", (13,), specs,
+                         "fixture-code", FeatureFixture(), {"device": "cpu"})
+            want = {("capsule", 13, spec.name): spec for spec in specs}
+            with patch("study.__main__.expected", return_value=want):
+                records = valid_records(out, "holdout", "all", "fixture-code", verify_files=True)
+            legacy = records["capsule", 13, "cnn__supported_tail__fp16__65536"]
+            full = records["capsule", 13, "cnn__full__fp32"]
+            self.assertEqual(legacy["normal_digest"], full["normal_digest"])
+            self.assertLessEqual(legacy["bank_bytes"], 65536)
+
+    def test_decision_requires_same_backbone_noninferiority(self):
+        candidate = "fusion__emeans_soft__int8__32768"
+        own_full = "fusion__full__fp32"
+        cnn_full = "cnn__full__fp32"
+        lock = {
+            "budgets": list(BUDGETS),
+            "choices": {str(b): candidate if b == BUDGETS[0] else None for b in BUDGETS},
+        }
+        grouped = {candidate: [{"backbone": "fusion", "artifact_bytes": BUDGETS[0], "bank_bytes": BUDGETS[0]}]}
+        pair_summary = {
+            (candidate, cnn_full, "small_pro"): {
+                "reference_macro": 0.50, "candidate_macro": 0.50, "delta": 0.0,
+            },
+            (candidate, cnn_full, "small_aupro"): {
+                "reference_macro": 0.50, "candidate_macro": 0.50, "delta": 0.0,
+            },
+            (candidate, cnn_full, "normal_fpr"): {
+                "paired_categories": 5, "reference_macro": 0.01, "candidate_macro": 0.01, "delta": 0.0,
+            },
+            (candidate, own_full, "small_pro"): {
+                "reference_macro": 0.60, "candidate_macro": 0.50, "delta": -0.10,
+            },
+            (candidate, own_full, "small_aupro"): {
+                "reference_macro": 0.60, "candidate_macro": 0.50, "delta": -0.10,
+            },
+            (candidate, own_full, "normal_fpr"): {
+                "paired_categories": 5, "reference_macro": 0.01, "candidate_macro": 0.01, "delta": 0.0,
+            },
+        }
+        pair_categories = []
+        for cat in CATEGORIES["holdout"][:5]:
+            for metric, ref, delta in (
+                ("small_pro", cnn_full, 0.0), ("small_aupro", cnn_full, 0.0),
+                ("small_pro", own_full, -0.10), ("small_aupro", own_full, -0.10),
+            ):
+                pair_categories.append({
+                    "variant": candidate, "reference": ref, "metric": metric,
+                    "category": cat, "delta": delta, "delta_hist_lower": delta,
+                })
+        decision = _decision(lock, grouped, pair_summary, pair_categories, "holdout")
+        first = decision["budgets"][0]
+        self.assertTrue(first["gates"]["noninferiority_margin"])
+        self.assertTrue(first["gates"]["small_aupro_noninferiority"])
+        self.assertFalse(first["gates"]["same_backbone_noninferiority_margin"])
+        self.assertFalse(first["gates"]["same_backbone_small_aupro_noninferiority"])
+        self.assertEqual(first["status"], "does_not_qualify")
+
+    def test_decision_rejects_when_threshold_free_small_aupro_drops(self):
+        candidate = "cnn__greedy__int4__32768"
+        cnn_full = "cnn__full__fp32"
+        lock = {
+            "budgets": list(BUDGETS),
+            "choices": {str(b): candidate if b == BUDGETS[0] else None for b in BUDGETS},
+        }
+        grouped = {candidate: [{"backbone": "cnn", "artifact_bytes": BUDGETS[0], "bank_bytes": BUDGETS[0]}]}
+        pair_summary = {
+            (candidate, cnn_full, "small_pro"): {
+                "reference_macro": 0.50, "candidate_macro": 0.50, "delta": 0.0,
+            },
+            (candidate, cnn_full, "small_aupro"): {
+                "reference_macro": 0.50, "candidate_macro": 0.42, "delta": -0.08,
+            },
+            (candidate, cnn_full, "normal_fpr"): {
+                "paired_categories": 5, "reference_macro": 0.01, "candidate_macro": 0.019, "delta": 0.009,
+            },
+        }
+        pair_categories = [
+            {"variant": candidate, "reference": cnn_full, "metric": metric, "category": cat,
+             "delta": delta, "delta_hist_lower": delta}
+            for cat in CATEGORIES["holdout"][:5]
+            for metric, delta in (("small_pro", 0.0), ("small_aupro", -0.08))
+        ]
+        decision = _decision(lock, grouped, pair_summary, pair_categories, "holdout")
+        first = decision["budgets"][0]
+        self.assertTrue(first["gates"]["noninferiority_margin"])
+        self.assertFalse(first["gates"]["small_aupro_noninferiority"])
+        self.assertEqual(first["status"], "does_not_qualify")
+        for row in pair_categories:
+            if row["metric"] == "small_aupro":
+                row["delta"] = 0.0
+        decision = _decision(lock, grouped, pair_summary, pair_categories, "holdout")
+        self.assertEqual(decision["budgets"][0]["status"], "aupro_resolution_limited")
+
+    def test_feature_store_records_and_aggregates_encoder_stats(self):
+        import torch
+        from study.data import Sample
+        from study.features import FeatureStore, GRID
+
+        class DummyEncoder:
+            def __init__(self, name, device):
+                size = 8 if name == "cnn" else 4
+                self.model = torch.nn.Linear(size, 384)
+                self.param_count = sum(p.numel() for p in self.model.parameters())
+                self.param_bytes = sum(p.numel() * p.element_size() for p in self.model.parameters())
+
+            def __call__(self, samples):
+                return np.zeros((len(samples), GRID, GRID, 384), dtype=np.float32)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            img = root / "sample.png"
+            write_image(img, 10)
+            samples = [Sample(img, "sample.png")]
+            store = FeatureStore(root / "cache", "cpu", 1, {"device": "cpu"})
+            with patch("study.features.Encoder", side_effect=DummyEncoder):
+                store.get("cnn", samples, [("sample.png", "abc")], "build")
+                store.get("vit", samples, [("sample.png", "abc")], "build")
+            cnn_stats = store.backbone_stats("cnn")
+            vit_stats = store.backbone_stats("vit")
+            fusion_stats = store.backbone_stats("fusion")
+            self.assertEqual(
+                fusion_stats["encoder_param_bytes"],
+                cnn_stats["encoder_param_bytes"] + vit_stats["encoder_param_bytes"],
+            )
+            # Re-read from disk cache without instantiating Encoder again.
+            reloaded = FeatureStore(root / "cache", "cpu", 1, {"device": "cpu"})
+            reloaded.get("cnn", samples, [("sample.png", "abc")], "build")
+            self.assertEqual(reloaded.backbone_stats("cnn")["encoder_param_bytes"], cnn_stats["encoder_param_bytes"])
+
+    def test_visa_csv_and_converted_layouts_run_and_report(self):
+        specs = [Variant("cnn", "full", "fp32"), Variant("cnn", "random", "fp16", 32768)]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "visa_raw"
+            out = Path(directory) / "results"
+            write_fixture(root, "visa", "candle")
+            run_category(root, out, "visa", "candle", (13,), specs,
+                         "fixture-code", FeatureFixture(), {"device": "cpu"})
+            want = {("candle", 13, spec.name): spec for spec in specs}
+            with patch("study.__main__.expected", return_value=want):
+                records = valid_records(out, "visa", "locked", "fixture-code", verify_files=True)
+            report_dir = report(out, "visa", records=records)
+            self.assertTrue((report_dir / "decision.json").is_file())
+
+            converted = Path(directory) / "visa_pytorch"
+            for index in range(6):
+                write_image(converted / "pcb1" / "train" / "good" / f"{index:03d}.png", index)
+            write_image(converted / "pcb1" / "test" / "good" / "000.png", 20)
+            write_image(converted / "pcb1" / "test" / "anomaly" / "000.png", 21)
+            mask = np.zeros((40, 50), np.uint8)
+            mask[3, 4] = 1
+            write_image(converted / "pcb1" / "ground_truth" / "anomaly" / "000.png", mask)
+            groups, _ = normal_splits(converted, "pcb1", "visa")
+            tests = test_split(converted, "pcb1", "visa")
+            self.assertEqual(len(groups["build"]) + len(groups["calibration"]), 6)
+            self.assertEqual(sum(s.mask is not None for s in tests), 1)
+
+    def test_ksdd2_filters_positive_training_images_and_runs(self):
+        specs = [Variant("cnn", "full", "fp32"), Variant("cnn", "random", "fp16", 32768)]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "ksdd2"
+            out = Path(directory) / "results"
+            write_fixture(root, "ksdd2", "surface")
+            groups, _ = normal_splits(root, "surface", "ksdd2")
+            train_ids = {s.image_id for split in groups.values() for s in split}
+            self.assertEqual(len(train_ids), 6)
+            self.assertNotIn("train/006.png", train_ids)
+            self.assertNotIn("train/007.png", train_ids)
+            run_category(root, out, "ksdd2", "surface", (13,), specs,
+                         "fixture-code", FeatureFixture(), {"device": "cpu"})
+            want = {("surface", 13, spec.name): spec for spec in specs}
+            with patch("study.__main__.expected", return_value=want):
+                records = valid_records(out, "ksdd2", "locked", "fixture-code", verify_files=True)
+            report_dir = report(out, "ksdd2", records=records)
+            self.assertIn("single-domain", (report_dir / "report.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

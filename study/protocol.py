@@ -6,9 +6,26 @@ CATEGORIES = {
     "dev": ("bottle", "cable", "carpet", "grid", "hazelnut", "leather", "metal_nut", "pill"),
     "holdout": ("capsule", "screw", "tile", "toothbrush", "transistor", "wood", "zipper"),
     "external": ("can", "fabric", "fruit_jelly", "rice", "sheet_metal", "vial", "wallplugs", "walnuts"),
+    "visa": (
+        "candle", "capsules", "cashew", "chewinggum", "fryum", "macaroni1",
+        "macaroni2", "pcb1", "pcb2", "pcb3", "pcb4", "pipe_fryum",
+    ),
+    "ksdd2": ("surface",),
 }
+EVALUATION_PHASES = ("external", "visa", "ksdd2")
 SEEDS = (13, 37, 73)
 BUDGETS = (32768, 131072, 524288, 2097152)
+PROTOTYPE_BUDGETS = (65536, 131072, 262144, 524288)
+PROTOTYPE_ABLATION_BUDGET = 262144
+PROTOTYPE_MAIN = "emeans_soft"
+PROTOTYPE_SEARCH = "prototype-search"
+EMBEDDING_DIM = 384
+DEFAULT_PCA_DIM = 64
+DEFAULT_EXPANSION = 4
+PROJECTED_SELECTORS = {
+    "pca_greedy", "emeans_only", "emeans_greedy", "emeans_hard", "emeans_soft_count",
+    PROTOTYPE_MAIN, "lloyd_greedy", "emeans_late",
+}
 REPRESENTATIONS = ("cnn", "vit", "fusion")
 ENCODINGS = ("fp32", "fp16", "int8", "int4")
 INPUT_SIDE = 392
@@ -23,7 +40,7 @@ MIN_BASELINE = 0.20
 NONINFERIORITY_MARGIN = 0.03
 MAX_TEST_FPR = 0.02
 MAX_FPR_INCREASE = 0.01
-VERSION = 1
+VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -33,12 +50,25 @@ class Variant:
     encoding: str
     budget: int | None = None
     rows: int | None = None
+    pca_dim: int | None = None
+    expansion: int = DEFAULT_EXPANSION
+
+    @property
+    def projection_dim(self):
+        if self.selector not in PROJECTED_SELECTORS:
+            return None
+        return DEFAULT_PCA_DIM if self.pca_dim is None else self.pca_dim
 
     @property
     def name(self):
         base = "__".join((self.backbone, self.selector, self.encoding))
         if self.budget is not None:
-            return f"{base}__{self.budget}"
+            base = f"{base}__{self.budget}"
+            if self.pca_dim is not None:
+                base += f"__pca{self.pca_dim}" if self.pca_dim else "__raw"
+            if self.expansion != DEFAULT_EXPANSION:
+                base += f"__rho{self.expansion}"
+            return base
         if self.rows is not None:
             return f"{base}__rows{self.rows}"
         return base
@@ -52,9 +82,91 @@ def candidates():
             yield Variant("cnn", selector, "fp16", budget)
 
 
+def prototype_choices():
+    return {str(budget): Variant("fusion", PROTOTYPE_MAIN, "int8", budget).name
+            for budget in PROTOTYPE_BUDGETS}
+
+
+def prototype_variants(phase):
+    primary = [
+        Variant("cnn", "full", "fp32"),
+        Variant("fusion", "full", "fp32"),
+        *(Variant(backbone, selector, "int8", budget)
+          for budget in PROTOTYPE_BUDGETS
+          for backbone, selector in (("cnn", "greedy"), ("fusion", "pca_greedy"),
+                                     ("fusion", PROTOTYPE_MAIN))),
+    ]
+    if phase in EVALUATION_PHASES:
+        return primary
+    budget = PROTOTYPE_ABLATION_BUDGET
+    return primary + [
+        Variant("vit", "full", "fp32"),
+        Variant("cnn", "supported_tail", "fp16", budget),
+        *(Variant(backbone, "greedy", "int8", b)
+          for b in PROTOTYPE_BUDGETS for backbone in ("vit", "fusion")
+          if not (b != budget and backbone == "fusion")),
+        *(Variant(backbone, selector, "int8", b)
+          for b in PROTOTYPE_BUDGETS
+          for backbone in ("cnn", "vit") for selector in ("pca_greedy", PROTOTYPE_MAIN)),
+        *(Variant("fusion", selector, "int8", budget) for selector in (
+            "emeans_only", "emeans_greedy", "emeans_hard", "emeans_soft_count",
+            "lloyd_greedy", "emeans_late",
+        )),
+        Variant("fusion", PROTOTYPE_MAIN, "fp16", budget),
+        Variant("fusion", PROTOTYPE_MAIN, "int4", budget),
+    ]
+
+
+def search_trials():
+    """Finite dev grid shared by planning, fitting, and the lock."""
+    from .bank import row_capacity
+    from .prototype import projection_bytes
+
+    trials = []
+    for budget in PROTOTYPE_BUDGETS:
+        anchor = budget == PROTOTYPE_ABLATION_BUDGET
+        for dim in (0, 16, 32, 64, 128):
+            encodings = ENCODINGS if anchor else (
+                ("fp16", "int8", "int4") if dim in (0, 32, 64) else ("int8",)
+            )
+            for encoding in encodings:
+                available = budget - projection_bytes(EMBEDDING_DIM, dim)
+                if row_capacity(encoding, dim or EMBEDDING_DIM, available) < 1:
+                    continue
+                for selector in ("pca_greedy", PROTOTYPE_MAIN):
+                    trials.append(Variant("fusion", selector, encoding, budget, pca_dim=dim))
+    b = PROTOTYPE_ABLATION_BUDGET
+    trials.extend(
+        Variant(branch, selector, "int8", budget, pca_dim=dim)
+        for budget in PROTOTYPE_BUDGETS
+        for branch in ("cnn", "vit") for dim in (32, 64)
+        for selector in ("pca_greedy", PROTOTYPE_MAIN)
+    )
+    trials.extend(
+        Variant("fusion", selector, "int8", b, pca_dim=64)
+        for selector in ("emeans_only", "emeans_greedy", "emeans_hard",
+                         "emeans_soft_count", "lloyd_greedy", "emeans_late")
+    )
+    trials.extend(
+        Variant("fusion", PROTOTYPE_MAIN, "int8", 131072, pca_dim=dim, expansion=ratio)
+        for dim in (32, 64) for ratio in (2, 8)
+    )
+    return sorted(trials, key=lambda v: (v.backbone, v.pca_dim, v.budget, v.encoding, v.name))
+
+
 def variants(phase, suite, choices=None):
+    if suite == PROTOTYPE_SEARCH:
+        refs = [Variant(backbone, "full", "fp32") for backbone in REPRESENTATIONS]
+        trials = search_trials()
+        if phase != "dev":
+            trials = [v for v in trials if v.name in choices]
+            active = {v.backbone for v in trials} | {"cnn"}
+            refs = [v for v in refs if v.backbone in active]
+        return refs + trials
+    if suite == "prototype":
+        return prototype_variants(phase)
     base = Variant("cnn", "full", "fp32")
-    if phase == "external" or suite == "locked":
+    if phase in EVALUATION_PHASES or suite == "locked":
         locked = set(choices.values())
         return [base, *(v for v in candidates() if v.name in locked)]
     core = [base, *candidates()]

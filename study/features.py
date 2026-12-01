@@ -3,13 +3,14 @@
 import json
 import os
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 from PIL import Image
 
 from .data import digest
-from .protocol import DINO_REVISION, GRID, INPUT_SIDE
-from .trace import canonical_hash, write_json
+from .protocol import DINO_REVISION, EMBEDDING_DIM, GRID, INPUT_SIDE
+from .trace import canonical_hash, read_json, write_json
 
 
 class Encoder:
@@ -34,6 +35,8 @@ class Encoder:
                 use_safetensors=True, attn_implementation="eager",
             )
         self.model.eval().requires_grad_(False).to(device)
+        self.param_count = int(sum(p.numel() for p in self.model.parameters()))
+        self.param_bytes = int(sum(p.numel() * p.element_size() for p in self.model.parameters()))
 
     def _cnn(self, x):
         F = self.F
@@ -65,7 +68,7 @@ class Encoder:
                 output = self._cnn(x)
             else:
                 tokens = self.model(pixel_values=x).last_hidden_state[:, 1:]
-                output = tokens.reshape(len(x), GRID, GRID, 384)
+                output = tokens.reshape(len(x), GRID, GRID, EMBEDDING_DIM)
             output = self.F.normalize(output, dim=-1)
         return output.cpu().numpy()
 
@@ -81,6 +84,20 @@ class FeatureStore:
         self.batch_size = batch_size
         self.environment = environment
         self.encoders = {}
+        self._stats = {}
+
+    def backbone_stats(self, name):
+        if name == "fusion":
+            cnn = self._stats.get("cnn")
+            vit = self._stats.get("vit")
+            if not cnn or not vit:
+                return {}
+            return {
+                "encoder_param_count": cnn["encoder_param_count"] + vit["encoder_param_count"],
+                "encoder_param_bytes": cnn["encoder_param_bytes"] + vit["encoder_param_bytes"],
+                "encoder_ms_per_image": cnn["encoder_ms_per_image"] + vit["encoder_ms_per_image"],
+            }
+        return dict(self._stats.get(name, {}))
 
     def get(self, name, samples, source, split):
         if name in self.encoders:
@@ -98,25 +115,44 @@ class FeatureStore:
             "environment": self.environment,
         })
         path = self.path / f"{name}-{signature}.npy"
+        meta_path = path.with_suffix(".json")
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists():
             if encoder is None:
                 encoder = self.encoders[name] = Encoder(name, self.device)
             temporary = path.with_name(f"{path.stem}.{os.getpid()}.tmp")
             target = np.lib.format.open_memmap(
-                temporary, "w+", dtype=np.float32, shape=(len(samples), GRID, GRID, 384)
+                temporary, "w+", dtype=np.float32, shape=(len(samples), GRID, GRID, EMBEDDING_DIM)
             )
+            elapsed_s = 0.0
             try:
                 for start in range(0, len(samples), self.batch_size):
                     batch = samples[start:start + self.batch_size]
-                    target[start:start + len(batch)] = encoder(batch)
+                    t0 = perf_counter()
+                    encoded = encoder(batch)
+                    elapsed_s += perf_counter() - t0
+                    target[start:start + len(batch)] = encoded
                 target.flush()
             finally:
                 del target
             temporary.replace(path)
-            write_json(path.with_suffix(".json"), {"signature": signature, "sources": source})
+            stats = {
+                "encoder_param_count": encoder.param_count,
+                "encoder_param_bytes": encoder.param_bytes,
+                "encoder_ms_per_image": (elapsed_s * 1000.0) / len(samples),
+            }
+            write_json(meta_path, {"signature": signature, "sources": source, **stats})
+            self._stats[name] = stats
+        else:
+            meta = read_json(meta_path) or {}
+            if "encoder_param_bytes" in meta:
+                self._stats[name] = {
+                    "encoder_param_count": int(meta["encoder_param_count"]),
+                    "encoder_param_bytes": int(meta["encoder_param_bytes"]),
+                    "encoder_ms_per_image": float(meta["encoder_ms_per_image"]),
+                }
         bank = np.load(path, mmap_mode="r", allow_pickle=False)
-        if bank.shape != (len(samples), GRID, GRID, 384) or bank.dtype != np.float32:
+        if bank.shape != (len(samples), GRID, GRID, EMBEDDING_DIM) or bank.dtype != np.float32:
             raise ValueError(f"Invalid feature-cache shape or dtype: {path}")
         return bank
 

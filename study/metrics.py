@@ -1,11 +1,10 @@
 """Source-resolution region metrics and bounded-memory pooled pixel ranking."""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 import numpy as np
 from scipy import ndimage
 
-CALIBRATION_PIXEL_LIMIT = 1_000_000
 PIXEL_SCORE_BINS = 65_536
 STRATA = ("small", "medium", "large")
 
@@ -17,40 +16,67 @@ def _score_map(scores: np.ndarray) -> np.ndarray:
     return scores
 
 
-def calibrate(normal_maps: Iterable[np.ndarray], fpr: float = 0.01) -> float:
-    """Calibrate strict exceedance on normal pixels in deterministic image order.
+def _score_keys(scores: np.ndarray) -> np.ndarray:
+    """Convert finite float32 scores to unsigned keys with numerical ordering."""
+    bits = np.asarray(scores, dtype=np.float32, order="C").view(np.uint32)
+    sign = np.uint32(0x80000000)
+    keys = np.where(bits >= sign, ~bits, bits ^ sign)
+    keys[keys == sign - 1] = sign  # -0 and +0 compare equal.
+    return keys
 
-    Use all pixels through one million, then every stride-th pooled pixel,
-    increasing the stride by powers of two to keep the sample within the limit.
-    Samples stay proportional to original image area up to rounding by the stride.
+
+def calibration(
+    normal_maps: Iterable[np.ndarray] | Callable[[], Iterable[np.ndarray]], fpr: float = 0.01,
+) -> tuple[float, float]:
+    """Return the exact pooled float32 threshold and strict exceedance rate.
+
+    Two passes over the maps locate the high and low 16 bits of the order
+    statistic. Working memory is bounded by the largest map and two histograms.
+    Pass a reiterable source or a factory to stream maps on both passes.
     """
     if not 0 <= fpr < 1:
         raise ValueError("fpr must lie in [0, 1)")
-    sample = np.empty(0, dtype=np.float32)
-    seen = 0
-    stride = 1
-    for scores in normal_maps:
-        pixels = _score_map(scores).ravel()
-        total = seen + pixels.size
-        previous_stride = stride
-        while (total + stride - 1) // stride > CALIBRATION_PIXEL_LIMIT:
-            stride *= 2
-        sample = np.concatenate((sample[::stride // previous_stride], pixels[(-seen) % stride::stride]))
-        seen = total
-    if not sample.size:
+    if callable(normal_maps):
+        map_source = normal_maps
+    else:
+        if iter(normal_maps) is normal_maps:
+            normal_maps = tuple(normal_maps)
+
+        def map_source():
+            return iter(normal_maps)
+
+    high_counts = np.zeros(PIXEL_SCORE_BINS, dtype=np.int64)
+    for scores in map_source():
+        keys = _score_keys(_score_map(scores))
+        high_counts += np.bincount((keys >> 16).ravel(), minlength=PIXEL_SCORE_BINS)
+    high_cumulative = np.cumsum(high_counts)
+    total = int(high_cumulative[-1])
+    if not total:
         raise ValueError("calibration requires normal score maps")
-    index = sample.size - int(fpr * sample.size) - 1
-    sample.partition(index)
-    return float(sample[index])
+    rank = total - int(fpr * total) - 1
+    high = int(np.searchsorted(high_cumulative, rank, side="right"))
+    before = int(high_cumulative[high] - high_counts[high])
+
+    low_counts = np.zeros_like(high_counts)
+    for scores in map_source():
+        keys = _score_keys(_score_map(scores))
+        low = keys[(keys >> 16) == high] & np.uint32(0xFFFF)
+        low_counts += np.bincount(low, minlength=PIXEL_SCORE_BINS)
+    cumulative = np.cumsum(low_counts)
+    low = int(np.searchsorted(cumulative, rank - before, side="right"))
+    key = (high << 16) | low
+    bits = key ^ (0x80000000 if key >= 0x80000000 else 0xFFFFFFFF)
+    threshold = float(np.uint32(bits).view(np.float32))
+    return threshold, (total - before - int(cumulative[low])) / total
+
+
+def calibrate(normal_maps: Iterable[np.ndarray], fpr: float = 0.01) -> float:
+    return calibration(normal_maps, fpr)[0]
 
 
 def _score_bins(scores: np.ndarray) -> np.ndarray:
     """Map float32 values to monotone bins by keeping seven mantissa bits."""
-    bits = np.asarray(scores, dtype=np.float32, order="C").view(np.uint32)
-    bins = (bits >> 16).astype(np.uint16)
-    bins ^= np.where(bins >= 0x8000, np.uint16(0xFFFF), np.uint16(0x8000))
-    bins[bins == 0x7FFF] = 0x8000
-    return bins
+    return (_score_keys(scores) >> 16).astype(np.uint16)
 
 
 def _ranking(positive: np.ndarray, negative: np.ndarray) -> tuple[float | None, float | None]:

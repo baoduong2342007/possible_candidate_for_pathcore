@@ -11,7 +11,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image
 
-from .data import Sample, native_mask
+from .data import Sample, native_mask, test_split
+from .protocol import CATEGORIES
 from .trace import read_json
 
 
@@ -54,7 +55,7 @@ def panel_examples(out, data, phase, category, seed, variant_a, variant_b):
     if normal:
         nominations.append(("normal_control", min(normal), None))
 
-    source_masks = {row[0]: row[2] is not None for row in records[0]["test_sources"]}
+    source_masks = {s.image_id: s.mask for s in test_split(data, category, phase)}
     score_grids = []
     for name in names:
         with np.load(folder / f"{name}.maps.npz", allow_pickle=False) as archive:
@@ -66,13 +67,7 @@ def panel_examples(out, data, phase, category, seed, variant_a, variant_b):
         image = data / image_id
         with Image.open(image) as opened:
             rgb = opened.convert("RGB")
-        relative = Path(image_id)
-        if phase == "external":
-            mask_folder = data / relative.parts[0] / "test_public" / "ground_truth"
-        else:
-            mask_folder = data / relative.parts[0] / "ground_truth"
-        mask_path = mask_folder / relative.parent.name / f"{relative.stem}_mask.png"
-        mask = native_mask(Sample(image, image_id, mask_path if source_masks[image_id] else None),
+        mask = native_mask(Sample(image, image_id, source_masks.get(image_id)),
                            (rgb.height, rgb.width))
         figure, axes = plt.subplots(1, 5, figsize=(15, 3.5), layout="constrained")
         axes[0].imshow(rgb)
@@ -112,7 +107,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--data", required=True, type=Path)
-    parser.add_argument("--phase", required=True, choices=("dev", "holdout", "external"))
+    parser.add_argument("--phase", required=True, choices=tuple(CATEGORIES))
     parser.add_argument("--category", required=True)
     parser.add_argument("--seed", required=True, type=int)
     parser.add_argument("--variant-a", required=True)

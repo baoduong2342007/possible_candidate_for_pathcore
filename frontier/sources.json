@@ -1,0 +1,7 @@
+{
+  "superadd": ["https://github.com/LukasRoom/SuperADD.git", "44cf25144442fbbc1334ea59d1632327a4376d1a"],
+  "isvlpp": ["https://github.com/ISVL119/isvl-plusplus.git", "ba197c84a09b7acba4a47f0a6f5a424d6a05a6eb"],
+  "robis": ["https://github.com/HUST-SLOW/RoBiS.git", "c318cf430eaaea6e6f51783a0321d755dd79600c"],
+  "moviad": ["https://github.com/AMCO-UniPD/moviad.git", "02db44f17de0a1c0c68c62e8e914b98227f9e6ed"],
+  "patchcore": ["https://github.com/amazon-science/patchcore-inspection.git", "fcaa92f124fb1ad74a7acf56726decd4b27cbcad"]
+}
