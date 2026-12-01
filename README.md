@@ -41,13 +41,21 @@ Mọi pha đều kiểm tra mã băm SHA-256 nội dung để đảm bảo khôn
    - `centroid_supported_tail`, `centroid_supported`, `centroid_farthest`, `centroid_supported_tail_raw`: dùng đặc trưng `384` chiều lưu `FP16` + `support_offsets` `FP16` (`.npz`), tách nội bộ ~12,5% ảnh `build` làm `probe` (`max_bank_pool = 32768`, `centroid_candidates = 4096`, tìm 1-NN trên CPU `float64`).
 4. **Các đối chứng nội bộ khác ([study/bank.py](study/bank.py), [study/prototype.py](study/prototype.py)):**
    - `full` (`FP32` toàn bộ patch `build`), `random`, `greedy` (pool tối đa `32.768`), `centroid` (phân đôi cụm theo phương sai), `pca_greedy`, cùng các biến thể ablation ở `256 KiB` (`emeans_only`, `emeans_greedy`, `emeans_hard`, `emeans_soft_count`, `lloyd_greedy`, `emeans_late`).
+5. **Mô hình mới: Bank đoạn biến thiên xác nhận đa ảnh + patch (`segment_hybrid`, [study/segment.py](study/segment.py)):**
+   - **Công năng:** Mô hình hóa dải biến thiên liên tục của mỗi cụm bằng đoạn thẳng 1D có mặt nạ xác nhận từ nhiều ảnh chuẩn để nén nhiều biến thể chuẩn vào một bản ghi (`70` B ở `PCA32`), đồng thời giữ nguyên khoảng trống chưa từng được quan sát để không kéo tụt điểm lỗi nhỏ (`small_pro` / `small_aupro`), và cho đoạn thẳng cạnh tranh trực tiếp với patch thật theo hiệu quả giảm sai lệch trên mỗi byte.
+   - **Cơ chế kỹ thuật (`SegmentFit` & định dạng `PCSEGB01`):**
+     - Tách nội bộ ~`12,5%` ảnh `build` làm `probe` (giữ nguyên tính `normal-only`, không chạm `calibration`), fit `PCA32` (`26.128` B) trên phần `core` (`<= 32.768` patch), ước lượng $\varepsilon$ bằng phân vị `0,90` của khoảng cách 1-NN giữa các cặp ảnh `build` khác nhau.
+     - Gom `core` bằng `e-means` (`K <= 1.024`, tối thiểu `16` patch/cụm), lấy tâm $c$ và trục chính cục bộ đầu tiên $u$, chia đoạn $[t_{\min}, t_{\max}]$ thành `16` đoạn con. Lượng tử hóa và giải mã đúng về tọa độ suy luận (`c` INT8 + `scale_c`, `u` INT8 + `scale_u` chuẩn hóa đơn vị sau giải mã, `t_min/t_max` FP16, mặt nạ `16` bit = `70` B/bản ghi), chỉ bật những bit mà **ít nhất 2 ảnh chuẩn khác nhau** cùng có patch nằm cách cả hai đầu đoạn giải mã tối đa $\varepsilon$ (bảo đảm bất đẳng thức chặn dưới $d_{\text{seg}} \ge d_{\text{full}} - \varepsilon$).
+     - Cho tập đoạn đã xác nhận (`70` B) và tập patch rời INT8 (`32` B, ứng viên `greedy` tối đa `4.096` điểm) cạnh tranh bằng lazy greedy theo mức giảm sai số bình phương so với bank `full` trên `probe` chia cho chi phí byte biên (cộng phụ phí scale `256` B / `128` B ở bản ghi đầu tiên). Nếu ngân sách còn dư sau khi `probe` bão hòa, điền phần còn lại bằng các patch `core` xa nhất chưa dùng để không bỏ phí trần byte.
+     - **Biến thể kiểm định nhân quả (`segment_unmasked`):** Dùng **chính bank đoạn + patch đã chọn** ở `256 KiB` nhưng bật cả `16` bit mặt nạ (`0xFFFF`) để kiểm tra trực tiếp xem việc chặn khoảng trống đa ảnh có giúp giữ `small_pro` và `small_aupro` ở FPR thấp không.
 
 ## Thiết kế thí nghiệm so sánh
 
-- **3 nhánh suite (`--suite`) và seed:** Mọi lượt dùng 3 seed `13, 37, 73` (`full FP32` fit với seed `0` và dùng lại qua 3 seed):
+- **4 nhánh suite (`--suite`) và seed:** Mọi lượt dùng 3 seed `13, 37, 73` (`full FP32` fit với seed `0` và dùng lại qua 3 seed):
   - `core` (`29` cấu hình/nhóm/seed ở `32, 128, 512, 2.048 KiB`), `locked` (tối đa `4` lựa chọn từ `dev` + `cnn__full__fp32`), `all` (`49` cấu hình trên `dev`/`holdout` gồm `rows128`, `vit`/`fusion` `full` và `greedy FP16`, nhóm `supported*`).
   - `prototype` (`45` cấu hình trên `dev`/`holdout` ở `64, 128, 256, 512 KiB`, gồm đủ 2^2 − 1 backbone `cnn`/`vit`/`fusion` ở cả 4 trần và ablation chọn cụm ở `256 KiB`; `14` cấu hình trên `external`/`visa`/`ksdd2`).
   - `prototype-search` (`149` cấu hình trên `dev` ở `64, 128, 256, 512 KiB`, quét lưới hữu hạn từ PCA `0/16/32/64/128` và `FP32/FP16/INT8/INT4` — đủ cả 4 kiểu lưu tại mốc `256 KiB` — cùng 2^2 − 1 backbone ở cả 4 trần và `expansion ∈ {2, 4, 8}` tại `128 KiB`), khóa các vai trò (`winner`, `greedy`, `clustered`, `matched_greedy` — tối đa 3 cấu hình nén phân biệt mỗi trần) cùng các `full FP32` liên quan để xác nhận trên các pha giữ lại.
+  - `segment` (`16` cấu hình/nhóm/seed ở `64, 128, 256, 512 KiB`): gồm `cnn__full__fp32`, `fusion__full__fp32`, ba cấu hình `PCA32 + INT8` (`pca_greedy`, `emeans_soft`, `segment_hybrid`) tại cả 4 trần, cùng hai đối chứng tại `256 KiB` là `segment_unmasked` (`PCA32`) và `emeans_soft` (`PCA64`). Khóa cứng `segment_hybrid` ở cả 4 trần để xác nhận trên `holdout`, `external`, `visa`, `ksdd2`.
 - **Khóa giao thức (`lock.json`):** `python -m study lock` kiểm toàn vẹn tệp, SHA-256 mã nguồn (`implementation_digest`) và kết quả `dev`; các pha `holdout`, `external`, `visa`, `ksdd2` chỉ chạy khi khớp khóa.
 - Chấm đối chứng ngoài trên cùng `calibration`, `test` và mask gốc. FAISS PQ (MoViAD `ProductQuantizer`, 8 subspaces, FAISS PQ ADC 1-NN) tính cả index và PCA vào trần. Đối chứng chất lượng hệ thống gồm PatchCore full-frame, SuperADD, RoBiS, ISVL++ trên AD 2 và Dinomaly2-B single-class trên VisA. [Lệnh chạy và ma trận theo tập](frontier/README.md)
 - **Quy tắc kết luận (`decision.json`):** Hiệu chuẩn ngưỡng `1%` FPR trên `calibration`; `small_pro` tính trên thành phần liên thông 8 hướng diện tích `<= 0,1%` ảnh gốc; đạt trần khi `artifact_bytes <= budget`, `>= 5` nhóm ghép cặp, `full small_pro >= 20%`, cận dưới bootstrap 50.000 mẫu cấp nhóm (Bonferroni `0,05/4`) của cả `small_pro` và `small_aupro` `>= -3` điểm phần trăm so với **cả `cnn__full__fp32` lẫn `full FP32` cùng backbone**, và `normal_fpr <= 2%` (tăng `<= +1` điểm phần trăm). Gate small-AUPRO dùng delta bảo thủ từ cận histogram.
@@ -123,14 +131,38 @@ python -m study report --phase external --suite prototype
 
 Với VisA hoặc KolektorSDD2, dùng cùng suite và khóa. Thay `--phase` và `--data` theo bảng ở trên. Đọc KolektorSDD2 như kiểm chứng mô tả trên một miền. Suite `core` và `all` dùng để phân tích CNN và các đối chứng bổ sung ở lưới byte khác. [Giao thức](docs/protocol.md)
 
+**4. Chạy và thiết lập mô hình mới `--suite segment` (`results/bank-segment`).** Không cần cài thêm gói ngoài môi trường chuẩn ở trên (`torch`, `torchvision`, `faiss-cpu`, `numpy`, `scipy`, `pillow`). Bước pilot trên `bottle` giúp kiểm tra `n_segments`, `n_patches`, `mean_active_bits` và `epsilon` trong khóa `coverage` của tệp JSON kết quả trước khi chạy toàn bộ:
+
+```bash
+# Xem ma trận 16 cấu hình × 3 seed và chạy pilot 1 nhóm ở 256 KiB
+python -m study plan --phase dev --suite segment
+python -m study run --phase dev --suite segment --data data/mvtec_ad --device cuda --category bottle --seed 13 --out results/pilot-segment --variant fusion__pca_greedy__int8__262144__pca32 --variant fusion__emeans_soft__int8__262144__pca32 --variant fusion__segment_hybrid__int8__262144__pca32 --variant fusion__segment_unmasked__int8__262144__pca32
+
+# Chạy đủ dev và khóa giao thức cho toàn bộ 4 trần 64/128/256/512 KiB
+python -m study run --phase dev --suite segment --data data/mvtec_ad --device cuda
+python -m study lock --suite segment
+python -m study report --phase dev --suite segment
+
+# Kiểm chứng trên holdout, MVTec AD 2, VisA và KSDD2
+python -m study run --phase holdout --suite segment --data data/mvtec_ad --device cuda
+python -m study report --phase holdout --suite segment
+python -m study run --phase external --suite segment --data data/mvtec_ad2 --device cuda
+python -m study report --phase external --suite segment
+python -m study run --phase visa --suite segment --data data/visa --device cuda
+python -m study report --phase visa --suite segment
+python -m study run --phase ksdd2 --suite segment --data data/ksdd2 --device cuda
+python -m study report --phase ksdd2 --suite segment
+```
+
 ## Kiểm chứng và nhận kết quả
 
 ```bash
 python -m study verify --phase holdout --suite prototype-search
 python -m study verify --phase holdout --suite prototype
 python -m study verify --phase external --suite prototype-search
+python -m study verify --phase holdout --suite segment
 ```
 
-`report` kiểm artifact như `verify` trước khi xuất báo cáo. Giữ `lock.json`, JSON từng lượt, CSV, hình PNG và `decision.json`. RQ1 nằm trong `results/bank-prototype-search/holdout/report/decision.json`. RQ2 nằm trong khóa `prototype_vs_pca_greedy_at_256_kib` ở `results/bank-prototype/holdout/report/decision.json`. Trạng thái `aupro_resolution_limited` cho biết dữ liệu histogram chưa đủ để xác nhận trần theo cận bảo thủ. Đọc báo cáo tập ngoài riêng. [Hướng dẫn đọc từng tệp](docs/protocol.md#đọc-kết-quả-và-vẽ-hình) · [Đối chứng ngoài](frontier/README.md)
+`report` kiểm artifact như `verify` trước khi xuất báo cáo. Giữ `lock.json`, JSON từng lượt, CSV, hình PNG và `decision.json`. RQ1 nằm trong `results/bank-prototype-search/holdout/report/decision.json`. RQ2 nằm trong khóa `prototype_vs_pca_greedy_at_256_kib` ở `results/bank-prototype/holdout/report/decision.json`. Với `--suite segment`, kiểm tra kết quả giữ trần và khóa `segment_contrasts_at_256_kib` (so `segment_hybrid` với `pca_greedy`, `emeans_soft` và `segment_unmasked`) trong `results/bank-segment/holdout/report/decision.json` và `prototype_contrasts.csv`. Trạng thái `aupro_resolution_limited` cho biết dữ liệu histogram chưa đủ để xác nhận trần theo cận bảo thủ. Đọc báo cáo tập ngoài riêng. [Hướng dẫn đọc từng tệp](docs/protocol.md#đọc-kết-quả-và-vẽ-hình) · [Đối chứng ngoài](frontier/README.md)
 
 Thư mục dữ liệu và kết quả được bỏ qua bởi Git. Phần bàn giao công khai chứa mã và tài liệu. Hình ví dụ được tạo cục bộ từ ảnh benchmark và cần xử lý theo điều khoản của bộ dữ liệu trước khi công bố.

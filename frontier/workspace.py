@@ -11,7 +11,7 @@ from PIL import Image
 
 from study.__main__ import locked_choices
 from study.data import digest, image_shape, normal_splits, test_split
-from study.protocol import CATEGORIES, EVALUATION_PHASES, PROTOTYPE_SEARCH
+from study.protocol import CATEGORIES, EVALUATION_PHASES, PROTOTYPE_SEARCH, SEGMENT_SUITE
 from study.trace import canonical_hash, implementation_digest, read_json, write_json
 
 HOME = Path(__file__).resolve().parent
@@ -179,7 +179,7 @@ def main():
     stage.add_argument("--stage", type=Path, required=True)
     stage.add_argument("--study-out", type=Path, required=True)
     stage.add_argument("--phase", choices=("holdout", *EVALUATION_PHASES), required=True)
-    stage.add_argument("--suite", choices=("prototype", PROTOTYPE_SEARCH), default=PROTOTYPE_SEARCH)
+    stage.add_argument("--suite", choices=("prototype", PROTOTYPE_SEARCH, SEGMENT_SUITE), default=PROTOTYPE_SEARCH)
     stage.add_argument("--category", action="append")
     args = cli.parse_args()
     if args.command == "fetch":

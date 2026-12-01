@@ -371,15 +371,7 @@ def _select(vectors: np.ndarray, selector: str, count: int, seed: int) -> np.nda
     return rows
 
 
-def _encode(rows: np.ndarray, encoding: str) -> tuple[bytes, bytes]:
-    if encoding in _FLOAT_DTYPES:
-        with np.errstate(over="ignore"):
-            encoded = rows.astype(_FLOAT_DTYPES[encoding], copy=False)
-        if encoding == "fp16" and not np.isfinite(encoded).all():
-            raise ValueError("Some selected features exceed the finite fp16 range")
-        return b"", encoded.tobytes()
-
-    levels = _QUANT_LEVELS[encoding]
+def _symmetric_scales(rows: np.ndarray, levels: int) -> np.ndarray:
     low, high = rows.min(axis=0), rows.max(axis=0)
     magnitude = np.maximum(np.abs(low), np.abs(high))
     float32_limit = np.finfo(np.float32).max
@@ -390,7 +382,38 @@ def _encode(rows: np.ndarray, encoding: str) -> tuple[bytes, bytes]:
     scales = np.asarray(magnitude / levels, dtype="<f4")
     np.clip(scales, smallest_scale, largest_scale, out=scales)
     scales[magnitude == 0] = 1
+    return scales
 
+
+def quantize_int8(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute per-channel symmetric float32 scales and signed INT8 codes."""
+    rows = np.asarray(rows, dtype=np.float32)
+    levels = _QUANT_LEVELS["int8"]
+    scales = _symmetric_scales(rows, levels)
+    codes = np.empty(rows.shape, dtype=np.int8)
+    for start in range(0, len(rows), _BANK_BLOCK):
+        stop = min(start + _BANK_BLOCK, len(rows))
+        values = rows[start:stop] / scales
+        np.rint(values, out=values)
+        np.clip(values, -levels, levels, out=values)
+        codes[start:stop] = values.astype(np.int8)
+    return scales, codes
+
+
+def _encode(rows: np.ndarray, encoding: str) -> tuple[bytes, bytes]:
+    if encoding in _FLOAT_DTYPES:
+        with np.errstate(over="ignore"):
+            encoded = rows.astype(_FLOAT_DTYPES[encoding], copy=False)
+        if encoding == "fp16" and not np.isfinite(encoded).all():
+            raise ValueError("Some selected features exceed the finite fp16 range")
+        return b"", encoded.tobytes()
+
+    if encoding == "int8":
+        scales, codes = quantize_int8(rows)
+        return scales.tobytes(), codes.view(np.uint8).tobytes()
+
+    levels = _QUANT_LEVELS[encoding]
+    scales = _symmetric_scales(rows, levels)
     count, dim = rows.shape
     stride = _byte_layout(encoding, dim)[1]
     payload = np.empty((count, stride), dtype=np.uint8)
@@ -399,12 +422,9 @@ def _encode(rows: np.ndarray, encoding: str) -> tuple[bytes, bytes]:
         values = rows[start:stop] / scales
         np.rint(values, out=values)
         np.clip(values, -levels, levels, out=values)
-        if encoding == "int8":
-            payload[start:stop] = values.astype(np.int8).view(np.uint8)
-        else:
-            codes = values.astype(np.int8).view(np.uint8) & 0x0F
-            payload[start:stop] = codes[:, ::2]
-            payload[start:stop, :dim // 2] |= codes[:, 1::2] << 4
+        codes = values.astype(np.int8).view(np.uint8) & 0x0F
+        payload[start:stop] = codes[:, ::2]
+        payload[start:stop, :dim // 2] |= codes[:, 1::2] << 4
     return scales.tobytes(), payload.tobytes()
 
 

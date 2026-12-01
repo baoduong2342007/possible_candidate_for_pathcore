@@ -22,6 +22,10 @@ from .protocol import (
     PROTOTYPE_BUDGETS,
     PROTOTYPE_MAIN,
     PROTOTYPE_SEARCH,
+    SEGMENT_MAIN,
+    SEGMENT_PCA_DIM,
+    SEGMENT_SUITE,
+    SEGMENT_UNMASKED,
     TARGET_FPR,
     Variant,
 )
@@ -226,7 +230,7 @@ def _decision(lock, grouped, pair_summary, pair_categories, phase):
         return {"status": "missing_lock", "minimum_qualifying_budget": None, "budgets": []}
     budgets = lock.get("budgets", BUDGETS)
     required = PROTOTYPE_BUDGETS if lock.get("development_suite") in (
-        "prototype", PROTOTYPE_SEARCH,
+        "prototype", PROTOTYPE_SEARCH, SEGMENT_SUITE,
     ) else BUDGETS
     if not budgets or len(set(budgets)) != len(budgets) or set(budgets) != set(required):
         raise ValueError(f"Lock budgets must match prescribed budgets {required}")
@@ -351,6 +355,13 @@ def _prototype_references(sample):
     if dim is not None:
         if selector != "pca_greedy":
             refs[Variant(backbone, "pca_greedy", encoding, budget, pca_dim=dim).name] = "prototype_coreset_only"
+        if selector == SEGMENT_MAIN:
+            refs[Variant(backbone, PROTOTYPE_MAIN, encoding, budget, pca_dim=dim).name] = "prototype_emeans_soft"
+            if budget == PROTOTYPE_ABLATION_BUDGET:
+                refs[Variant(backbone, SEGMENT_UNMASKED, encoding, budget,
+                             pca_dim=dim).name] = "prototype_segment_mask"
+                refs[Variant(backbone, PROTOTYPE_MAIN, encoding, budget).name] = "prototype_emeans_soft_pca64"
+            return refs
         if dim:
             raw = Variant(backbone, selector, encoding, budget, pca_dim=0,
                           expansion=sample.get("expansion", DEFAULT_EXPANSION))
@@ -402,6 +413,22 @@ def _prototype_gain(pair_summary, pair_categories):
     return result
 
 
+def _segment_contrasts(pair_summary, pair_categories):
+    """Prespecified 256 KiB comparisons for the confirmed-segment hybrid bank."""
+    budget = PROTOTYPE_ABLATION_BUDGET
+    candidate = Variant("fusion", SEGMENT_MAIN, "int8", budget, pca_dim=SEGMENT_PCA_DIM).name
+    comparators = (
+        ("vs_pca_greedy", Variant("fusion", "pca_greedy", "int8", budget, pca_dim=SEGMENT_PCA_DIM).name),
+        ("vs_emeans_soft_pca32", Variant("fusion", PROTOTYPE_MAIN, "int8", budget, pca_dim=SEGMENT_PCA_DIM).name),
+        ("vs_segment_unmasked", Variant("fusion", SEGMENT_UNMASKED, "int8", budget, pca_dim=SEGMENT_PCA_DIM).name),
+        ("vs_emeans_soft_pca64", Variant("fusion", PROTOTYPE_MAIN, "int8", budget).name),
+    )
+    return {
+        label: _superiority_check(candidate, comp, budget, pair_summary, pair_categories, 0.05)
+        for label, comp in comparators
+    }
+
+
 def _search_contrasts(lock, pair_summary, pair_categories):
     """Test whether the locked clustered candidate beats matched greedy at each budget."""
     shortlist = lock.get("shortlist", {})
@@ -436,7 +463,7 @@ def _plot(report_dir, phase, grouped, paired, choices, metric=PRIMARY):
         if dim is not None and phase == "dev":
             # The CSV contains the complete grid. Keep the dev chart readable.
             if (sample["backbone"] != "fusion" or sample["encoding"] != "int8"
-                    or sample["selector"] not in ("pca_greedy", PROTOTYPE_MAIN)
+                    or sample["selector"] not in ("pca_greedy", PROTOTYPE_MAIN, SEGMENT_MAIN, SEGMENT_UNMASKED)
                     or expansion != DEFAULT_EXPANSION):
                 continue
         label = " / ".join(sample[key] for key in ("backbone", "selector", "encoding"))
@@ -676,6 +703,8 @@ def report(outdir: str | Path, phase: str, records: dict | None = None) -> Path:
             decision["prototype_search_clustered_vs_matched_greedy"] = _search_contrasts(
                 lock, lookup, paired_categories
             )
+        elif lock and lock.get("development_suite") == SEGMENT_SUITE:
+            decision["segment_contrasts_at_256_kib"] = _segment_contrasts(lookup, paired_categories)
         (report_dir / "decision.json").write_text(json.dumps(decision, indent=2) + "\n", encoding="utf-8")
     _plot(report_dir, phase, grouped, paired, choices)
     _plot(report_dir, phase, grouped, paired, choices, metric="normal_fpr")

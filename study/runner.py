@@ -16,7 +16,7 @@ from .bank import Bank, fit_bank
 from .data import digest, image_shape, native_mask, normal_splits, test_split
 from .features import FeatureStore, capture_samples, fuse
 from .metrics import calibration, evaluate
-from .protocol import AUPRO_CUTOFF, BUDGETS, GRID, SMALL_AREA, TARGET_FPR
+from .protocol import AUPRO_CUTOFF, BUDGETS, GRID, SEGMENT_SELECTORS, SEGMENT_UNMASKED, SMALL_AREA, TARGET_FPR
 from .trace import canonical_hash, read_json, verify_run_files, write_json
 
 LEGACY = {
@@ -267,17 +267,32 @@ def run_category(root, out, phase, category, seeds, variants, run_id, store, env
             elif prototype:
                 from .prototype import Projection, PrototypeFit
 
-                key = (variant.backbone, projection_dim)
+                is_segment = variant.selector in SEGMENT_SELECTORS
+                key = (variant.backbone, projection_dim, is_segment)
                 if key not in prototype_fits:
-                    prototype_fits[key] = PrototypeFit(train, seed, projection_dim)
-                    if len(prototype_fits) > 2:
+                    if is_segment:
+                        from .segment import SegmentFit
+
+                        prototype_fits[key] = SegmentFit(train, seed, projection_dim)
+                    else:
+                        prototype_fits[key] = PrototypeFit(train, seed, projection_dim)
+                    if len(prototype_fits) > 3:
                         prototype_fits.popitem(last=False)
                 prototype_fits.move_to_end(key)
                 fit = prototype_fits[key]
-                bank, diagnostics = fit.fit(variant.selector, variant.encoding, variant.budget,
-                                            variant.expansion)
-                bank.save(bank_path)
-                model = Bank.load(bank_path)
+                if is_segment:
+                    from .segment import SegmentBank
+
+                    bank, diagnostics = fit.fit(
+                        variant.budget, unmasked=(variant.selector == SEGMENT_UNMASKED),
+                    )
+                    bank.save(bank_path)
+                    model = SegmentBank.load(bank_path)
+                else:
+                    bank, diagnostics = fit.fit(variant.selector, variant.encoding, variant.budget,
+                                                variant.expansion)
+                    bank.save(bank_path)
+                    model = Bank.load(bank_path)
                 expected_bytes = model.nbytes
                 n_vectors = model.count
                 bank_dim = model.dim
@@ -363,7 +378,7 @@ def run_category(root, out, phase, category, seeds, variants, run_id, store, env
                     encoder_stats["encoder_ms_per_image"] + timing["search_median_ms"]
                 )
             runtime_memory = {
-                "bank_decoded_fp32_bytes": int(n_vectors * bank_dim * 4),
+                "bank_decoded_fp32_bytes": getattr(model, "decoded_fp32_bytes", int(n_vectors * bank_dim * 4)),
                 "cuda_resident_bytes": cuda_resident_bytes,
                 "cuda_peak_allocated_bytes": cuda_peak_bytes,
                 "process_rss_bytes": rss_bytes,

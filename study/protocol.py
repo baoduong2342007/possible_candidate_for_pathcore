@@ -19,12 +19,17 @@ PROTOTYPE_BUDGETS = (65536, 131072, 262144, 524288)
 PROTOTYPE_ABLATION_BUDGET = 262144
 PROTOTYPE_MAIN = "emeans_soft"
 PROTOTYPE_SEARCH = "prototype-search"
+SEGMENT_MAIN = "segment_hybrid"
+SEGMENT_UNMASKED = "segment_unmasked"
+SEGMENT_SUITE = "segment"
+SEGMENT_PCA_DIM = 32
+SEGMENT_SELECTORS = {SEGMENT_MAIN, SEGMENT_UNMASKED}
 EMBEDDING_DIM = 384
 DEFAULT_PCA_DIM = 64
 DEFAULT_EXPANSION = 4
 PROJECTED_SELECTORS = {
     "pca_greedy", "emeans_only", "emeans_greedy", "emeans_hard", "emeans_soft_count",
-    PROTOTYPE_MAIN, "lloyd_greedy", "emeans_late",
+    PROTOTYPE_MAIN, "lloyd_greedy", "emeans_late", *SEGMENT_SELECTORS,
 }
 REPRESENTATIONS = ("cnn", "vit", "fusion")
 ENCODINGS = ("fp32", "fp16", "int8", "int4")
@@ -85,6 +90,27 @@ def candidates():
 def prototype_choices():
     return {str(budget): Variant("fusion", PROTOTYPE_MAIN, "int8", budget).name
             for budget in PROTOTYPE_BUDGETS}
+
+
+def segment_choices():
+    return {str(budget): Variant("fusion", SEGMENT_MAIN, "int8", budget, pca_dim=SEGMENT_PCA_DIM).name
+            for budget in PROTOTYPE_BUDGETS}
+
+
+def segment_variants(phase):
+    del phase
+    ablation = PROTOTYPE_ABLATION_BUDGET
+    return [
+        Variant("cnn", "full", "fp32"),
+        Variant("fusion", "full", "fp32"),
+        *(
+            Variant("fusion", selector, "int8", budget, pca_dim=SEGMENT_PCA_DIM)
+            for budget in PROTOTYPE_BUDGETS
+            for selector in ("pca_greedy", PROTOTYPE_MAIN, SEGMENT_MAIN)
+        ),
+        Variant("fusion", SEGMENT_UNMASKED, "int8", ablation, pca_dim=SEGMENT_PCA_DIM),
+        Variant("fusion", PROTOTYPE_MAIN, "int8", ablation),
+    ]
 
 
 def prototype_variants(phase):
@@ -165,6 +191,8 @@ def variants(phase, suite, choices=None):
         return refs + trials
     if suite == "prototype":
         return prototype_variants(phase)
+    if suite == SEGMENT_SUITE:
+        return segment_variants(phase)
     base = Variant("cnn", "full", "fp32")
     if phase in EVALUATION_PHASES or suite == "locked":
         locked = set(choices.values())

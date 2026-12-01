@@ -7,8 +7,8 @@ from statistics import fmean, median
 
 from .protocol import (
     BUDGETS, CATEGORIES, EVALUATION_PHASES, MAX_FPR_INCREASE, MAX_TEST_FPR, MIN_BASELINE, MIN_GROUPS,
-    NONINFERIORITY_MARGIN, PROTOTYPE_BUDGETS, PROTOTYPE_SEARCH, SEEDS, VERSION, Variant, candidates,
-    prototype_choices, search_trials, variants,
+    NONINFERIORITY_MARGIN, PROTOTYPE_BUDGETS, PROTOTYPE_SEARCH, SEEDS, SEGMENT_SUITE, VERSION, Variant,
+    candidates, prototype_choices, search_trials, segment_choices, variants,
 )
 from .trace import canonical_hash, implementation_digest, read_json, verify_run_files, write_json
 
@@ -163,6 +163,10 @@ def create_lock(out, code, suite="core"):
         choices = prototype_choices()
         rule = ("Prespecified fusion PCA e-means recurrence-weighted INT8 at every budget. "
                 "Development results do not select or tune the candidate.")
+    elif suite == SEGMENT_SUITE:
+        choices = segment_choices()
+        rule = ("Prespecified fusion PCA32 confirmed-segment + raw-patch INT8 bank at every budget. "
+                "Development results do not select or tune the candidate.")
     elif suite == PROTOTYPE_SEARCH:
         trials = search_trials()
         rankings = rank_development(rows, budgets, trials, search=True)
@@ -213,7 +217,8 @@ def parse():
     for command in ("plan", "run", "verify", "report"):
         sub = commands.add_parser(command)
         sub.add_argument("--phase", choices=CATEGORIES, required=True)
-        sub.add_argument("--suite", choices=("core", "all", "locked", "prototype", PROTOTYPE_SEARCH), default="core")
+        sub.add_argument("--suite", choices=("core", "all", "locked", "prototype", PROTOTYPE_SEARCH, SEGMENT_SUITE),
+                         default="core")
         sub.add_argument("--out", type=Path)
         if command == "run":
             sub.add_argument("--data", type=Path, required=True)
@@ -226,7 +231,7 @@ def parse():
                              choices=[b // 1024 for b in PROTOTYPE_BUDGETS],
                              help="Run part of prototype-search dev; the lock requires all budgets.")
     lock = commands.add_parser("lock")
-    lock.add_argument("--suite", choices=("core", "prototype", PROTOTYPE_SEARCH), default="core")
+    lock.add_argument("--suite", choices=("core", "prototype", PROTOTYPE_SEARCH, SEGMENT_SUITE), default="core")
     lock.add_argument("--out", type=Path)
     return parser.parse_args()
 
@@ -234,7 +239,7 @@ def parse():
 def main():
     args = parse()
     code = implementation_digest()
-    family = args.suite if args.suite in ("prototype", PROTOTYPE_SEARCH) else "core"
+    family = args.suite if args.suite in ("prototype", PROTOTYPE_SEARCH, SEGMENT_SUITE) else "core"
     if args.out is None:
         args.out = Path(f"results/bank-{family if family != 'core' else 'study'}")
     if args.command == "lock":

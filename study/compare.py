@@ -12,7 +12,7 @@ from .features import capture_samples
 from .metrics import calibration, evaluate
 from .protocol import (
     AUPRO_CUTOFF, CATEGORIES, EVALUATION_PHASES, PROTOTYPE_BUDGETS, PROTOTYPE_SEARCH,
-    SEEDS, SMALL_AREA, TARGET_FPR,
+    SEEDS, SEGMENT_SUITE, SMALL_AREA, TARGET_FPR,
 )
 from .report import _pair_metrics, _transitions, _write_csv
 from .trace import canonical_hash, implementation_digest, read_json, write_json
@@ -165,7 +165,7 @@ def main():
     cli.add_argument("--maps", type=Path, required=True)
     cli.add_argument("--out", type=Path, required=True)
     cli.add_argument("--phase", choices=("holdout", *EVALUATION_PHASES), required=True)
-    cli.add_argument("--suite", choices=("prototype", PROTOTYPE_SEARCH), default=PROTOTYPE_SEARCH)
+    cli.add_argument("--suite", choices=("prototype", PROTOTYPE_SEARCH, SEGMENT_SUITE), default=PROTOTYPE_SEARCH)
     cli.add_argument("--budget-kib", type=int, choices=[b // 1024 for b in PROTOTYPE_BUDGETS],
                      required=True)
     cli.add_argument("--reference", required=True)
