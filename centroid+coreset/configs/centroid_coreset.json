@@ -1,0 +1,24 @@
+{
+  "budgets_bytes": [196608, 524288],
+  "methods": [
+    "fp16_coreset",
+    "centroid_synthetic_top_r",
+    "centroid_synthetic_farthest",
+    "centroid_synthetic_supported_tail",
+    "centroid_farthest",
+    "centroid_score",
+    "centroid_supported",
+    "centroid_supported_tail",
+    "centroid_supported_tail_raw"
+  ],
+  "max_bank_pool": 8192,
+  "centroid_count": 32,
+  "centroid_candidates": 1536,
+  "centroid_probe_images": 16,
+  "centroid_patches_per_image": 32,
+  "centroid_tail_fraction": 0.05,
+  "centroid_tail_weight": 0.5,
+  "centroid_normalize": true,
+  "map_smoothing_sigma": 0.0,
+  "seed": 0
+}
