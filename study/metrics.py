@@ -5,7 +5,9 @@ from collections.abc import Callable, Iterable
 import numpy as np
 from scipy import ndimage
 
-PIXEL_SCORE_BINS = 65_536
+CALIBRATION_BINS = 65_536
+PIXEL_SCORE_SHIFT = 12
+PIXEL_SCORE_BINS = 1 << (32 - PIXEL_SCORE_SHIFT)
 STRATA = ("small", "medium", "large")
 
 
@@ -45,10 +47,10 @@ def calibration(
         def map_source():
             return iter(normal_maps)
 
-    high_counts = np.zeros(PIXEL_SCORE_BINS, dtype=np.int64)
+    high_counts = np.zeros(CALIBRATION_BINS, dtype=np.int64)
     for scores in map_source():
         keys = _score_keys(_score_map(scores))
-        high_counts += np.bincount((keys >> 16).ravel(), minlength=PIXEL_SCORE_BINS)
+        high_counts += np.bincount((keys >> 16).ravel(), minlength=CALIBRATION_BINS)
     high_cumulative = np.cumsum(high_counts)
     total = int(high_cumulative[-1])
     if not total:
@@ -61,7 +63,7 @@ def calibration(
     for scores in map_source():
         keys = _score_keys(_score_map(scores))
         low = keys[(keys >> 16) == high] & np.uint32(0xFFFF)
-        low_counts += np.bincount(low, minlength=PIXEL_SCORE_BINS)
+        low_counts += np.bincount(low, minlength=CALIBRATION_BINS)
     cumulative = np.cumsum(low_counts)
     low = int(np.searchsorted(cumulative, rank - before, side="right"))
     key = (high << 16) | low
@@ -75,8 +77,8 @@ def calibrate(normal_maps: Iterable[np.ndarray], fpr: float = 0.01) -> float:
 
 
 def _score_bins(scores: np.ndarray) -> np.ndarray:
-    """Map float32 values to monotone bins by keeping seven mantissa bits."""
-    return (_score_keys(scores) >> 16).astype(np.uint16)
+    """Map float32 values to monotone bins by keeping eleven mantissa bits."""
+    return (_score_keys(scores) >> PIXEL_SCORE_SHIFT).astype(np.uint32)
 
 
 def _ranking(positive: np.ndarray, negative: np.ndarray) -> tuple[float | None, float | None]:
@@ -132,7 +134,7 @@ def evaluate(
     """Evaluate source-resolution maps and 8-connected mask components.
 
     Image ranks and threshold decisions use exact scores. Pixel ranks and AUPRO
-    pool 65,536 ordered float32 score bins. AUPRO uses every nondefect pixel as
+    pool 2^20 ordered float32 score bins. AUPRO uses every nondefect pixel as
     its FPR denominator, integrates trapezoids through the cutoff, and divides
     by that cutoff. Fixed-threshold FPR uses only normal test images.
     """

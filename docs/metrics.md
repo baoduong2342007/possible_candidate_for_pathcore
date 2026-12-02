@@ -26,8 +26,8 @@ Tài liệu này mô tả chính xác ý nghĩa, công thức tính, phạm vi �
 | `medium_pro`, `large_pro`, `pro` | Trung bình recall theo vùng ở tầng `medium`, `large`, và toàn bộ vùng lỗi (`pro`). | Cho biết chất lượng định vị theo từng cỡ lỗi tại cùng ngưỡng 1% FPR hiệu chuẩn. |
 | **`small_aupro`** *(Đối chứng không ngưỡng)* | Diện tích dưới đường PRO (chỉ tính các vùng `small`) trong dải FPR nền `0% → 5%` (`AUPRO_CUTOFF = 0.05`), chuẩn hóa chia cho `0,05`. Mẫu số FPR dùng toàn bộ pixel không lỗi (gồm nền của cả ảnh lỗi). | **Không phụ thuộc vào một ngưỡng đơn lẻ**, giúp loại trừ trường hợp `small_pro` tăng giả tạo chỉ vì ngưỡng hiệu chuẩn bị trượt sang FPR cao hơn. Bắt buộc đạt biên `>= -3 pp` trong `decision.json`. |
 | `medium_aupro`, `large_aupro`, `aupro` | Tương tự `small_aupro` cho tầng `medium`, `large` và toàn bộ thành phần. | Đánh giá đường định vị tổng thể ở vùng FPR thấp (`<= 5%`). |
-| `aupro_hist_lower`, `aupro_hist_upper` | Cận dưới và cận trên của `aupro` do rời rạc hóa `65.536` bin float32 (tương ứng `small_aupro_hist_lower/upper`, v.v.). | Dùng để kiểm tra xem có bị trùng bin/rời rạc hóa điểm làm sai lệch tích phân AUPRO hay không; hai cận sát nhau chứng tỏ histogram đủ mịn. |
-| `pixel_auroc`, `pixel_ap` | Diện tích dưới đường ROC và Average Precision trên toàn bộ pixel test (dùng 65.536 bin float32 có thứ tự). | `pixel_auroc` thường dễ bão hòa khi lỗi chiếm diện tích nhỏ; `pixel_ap` nhạy hơn với báo động giả ở nền trên toàn ảnh. |
+| `aupro_hist_lower`, `aupro_hist_upper` | Cận dưới và cận trên của `aupro` do rời rạc hóa `2^20` bin float32 (11 bit định trị) (tương ứng `small_aupro_hist_lower/upper`, v.v.). | Dùng để kiểm tra xem có bị trùng bin/rời rạc hóa điểm làm sai lệch tích phân AUPRO hay không; hai cận sát nhau chứng tỏ histogram đủ mịn. |
+| `pixel_auroc`, `pixel_ap` | Diện tích dưới đường ROC và Average Precision trên toàn bộ pixel test (dùng 2^20 bin float32 có thứ tự). | `pixel_auroc` thường dễ bão hòa khi lỗi chiếm diện tích nhỏ; `pixel_ap` nhạy hơn với báo động giả ở nền trên toàn ảnh. |
 | `image_auroc`, `image_ap` | ROC-AUC và AP cấp ảnh, điểm ảnh lấy `max` của score map đã nội suy về kích thước gốc (tính chính xác, không qua histogram). | Đánh giá khả năng phân loại ảnh bình thường và ảnh có lỗi; lưu ý `max` dễ bị kéo bởi 1 patch nhiễu đơn lẻ. |
 | **`normal_fpr`** | Tỷ lệ pixel bị báo dương (`score > threshold`) trên các **ảnh test chuẩn** (không tính nền của ảnh lỗi). | Kiểm tra xem ngưỡng học từ `calibration` có giữ được báo động giả thấp trên tập test chưa thấy hay không (trần cho phép tối đa `2%`). |
 | `*_pro_at_full_threshold`, `normal_fpr_at_full_threshold` | Chấm lại các cấu hình không dùng PCA (cùng thang khoảng cách 384D) bằng chính ngưỡng của `full FP32` cùng backbone. | Cô lập tác động của **dịch chuyển thang điểm** (threshold shift) so với sai lệch thứ hạng cục bộ. |
@@ -38,15 +38,19 @@ Tài liệu này mô tả chính xác ý nghĩa, công thức tính, phạm vi �
 
 * **Tổng hợp theo cặp (`paired_metrics.csv`, `paired_categories.csv`):**
   * Với từng `(category, seed)`, tính `delta = candidate - reference`. Trung bình qua các seed trong cùng nhóm sản phẩm, rồi lấy trung bình đều (macro) giữa các nhóm.
-  * `ci95_low`, `ci95_high`: khoảng tin cậy 95% hai phía từ **50.000 mẫu bootstrap** ở cấp nhóm sản phẩm (`N >= 2`).
-  * `small_pro_lower_bound`, `small_aupro_lower_bound`: phân vị `0,05 / 4 = 0,0125` (cận dưới một phía đã hiệu chỉnh Bonferroni cho 4 trần byte) của bootstrap ghép cặp. Đối với small-AUPRO, bootstrap dùng delta bảo thủ giữa cận dưới histogram của ứng viên và cận trên histogram của full. Khi chỉ điểm ước lượng qua gate, trạng thái là `aupro_resolution_limited`.
+  * `ci95_low`, `ci95_high`: khoảng tin cậy 95% hai phía **mô tả** từ **50.000 mẫu bootstrap** ở cấp nhóm sản phẩm (`N >= 2`).
+  * `small_pro_lower_bound`, `small_aupro_lower_bound`: cận dưới **Student-t một phía** ở `α = 0,05`: `mean − t(0,95; n−1) · sd / √n` trên delta theo nhóm (cần ít nhất 5 nhóm). Các trần được kiểm theo thứ tự cố định từ lớn đến nhỏ và dừng ở trần đầu tiên không đạt (`testing_procedure = fixed_sequence_largest_budget_first`). Đối với small-AUPRO, cận dùng delta bảo thủ giữa cận dưới histogram của ứng viên và cận trên histogram của full. Khi chỉ điểm ước lượng qua gate, trạng thái là `aupro_resolution_limited`.
 * **Điều kiện đạt trần (`status == "qualifies"` trong `decision.json`):**
   Một cấu hình đã khóa đạt chuẩn duy trì chất lượng tại một trần byte khi thỏa **đồng thời**:
   1. `bank_bytes_within_budget`: mọi lượt đều có `artifact_bytes <= budget`.
   2. Có ít nhất `5` nhóm sản phẩm có dữ liệu ghép cặp (`MIN_GROUPS = 5`).
   3. Mức nền `full FP32` đạt tối thiểu `20%` `small_pro` (`MIN_BASELINE = 0.20`).
-  4. Cận dưới Bonferroni của delta `small_pro` và `small_aupro` đều `>= -3` điểm phần trăm (`-0.03`) so với **cả `cnn__full__fp32` lẫn `full FP32` cùng backbone** (khi dùng `vit` hoặc `fusion`).
+  4. Cận dưới Student-t một phía của delta `small_pro` và `small_aupro` đều `>= -3` điểm phần trăm (`-0.03`) so với **cả `cnn__full__fp32` lẫn `full FP32` cùng backbone** (khi dùng `vit` hoặc `fusion`).
   5. `normal_fpr` macro trên ảnh test chuẩn `<= 2%` và tăng không quá `+1` điểm phần trăm so với `full FP32`.
+* **Trạng thái khác của từng trần:** `insufficient_data` (thiếu nhóm ghép cặp, gồm KSDD2), `baseline_below_floor` (full dưới 20% small-PRO), `aupro_resolution_limited`, `does_not_qualify`, `not_tested_after_stop` (sau trần đầu tiên không đạt trong chuỗi cố định; xem `unadjusted_status`) và `no_locked_candidate`.
+* **Khả thi trên dev (`power.json`):** với mỗi biến thể có trần, so với CNN full và full cùng backbone: số nhóm, delta trung bình, độ lệch chuẩn delta theo nhóm, và `required_mean_delta` — mức delta trung bình tối thiểu để cận t vượt `−3 pp` ở 7 (`holdout`), 8 (`external`) và 12 (`visa`) nhóm nếu độ lệch chuẩn giữ như trên dev.
+* **Thang tham chiếu (`prototype_contrasts.csv`):** `ladder_selection_quantization` (ứng viên − `pool_full` cùng chiều), `ladder_pool` (`pool_full` − `pca_full`). Cặp `pca_full` − full cùng backbone nằm ở loại tham chiếu `same_backbone`.
+* **Kiểm kê dữ liệu (`python -m study.audit`):** số ảnh `build`, `calibration`, test chuẩn, test lỗi và số vùng `small`/`medium`/`large` theo nhóm; `subcell_components` đếm vùng nhỏ hơn một ô lưới 28 × 28 (`1/784` ≈ 0,128% diện tích ảnh). Công cụ chỉ đọc mask, không dùng điểm mô hình.
 * **Chuyển dịch vùng (`component_transitions.csv`):**
   * Quy ước một thành phần được tính là "phát hiện" khi `recall >= 50%`. Đếm `both_pass`, `lost` (full phát hiện nhưng nén bỏ sót), `gained` (full bỏ sót nhưng nén phát hiện) và `neither_pass`.
 * **Cơ chế sai số trên ảnh chuẩn (`coverage` trong JSON từng lượt):**

@@ -12,9 +12,10 @@ from PIL import Image
 from study.__main__ import locked_choices, valid_records
 from study.bank import Bank, fit_bank
 from study.data import normal_splits, test_split
+from study.audit import category_counts
 from study.metrics import calibrate, calibration, evaluate
-from study.protocol import BUDGETS, CATEGORIES, GRID, Variant
-from study.report import _decision, report
+from study.protocol import BUDGETS, CATEGORIES, GRID, SEGMENT_SUITE, Variant, variants
+from study.report import _decision, _t_lower, report
 from study.runner import NativeMaps, run_category
 
 
@@ -86,6 +87,32 @@ def write_fixture(root, phase, category):
     write_image(test / "good" / "000.png", 20)
     write_image(test / bad / "000.png", 21)
     write_image(gt / bad / "000_mask.png", mask)
+
+
+def decision_fixture(spec, categories=5, reference_pro=0.5):
+    """Build _decision inputs with constant category deltas; spec maps budget -> (variant, delta)."""
+    cnn_full = "cnn__full__fp32"
+    lock = {"budgets": list(BUDGETS),
+            "choices": {str(b): spec[b][0] if b in spec else None for b in BUDGETS}}
+    grouped, pair_summary, pair_categories = {}, {}, []
+    for budget, (variant, delta) in spec.items():
+        grouped[variant] = [{"backbone": "cnn", "artifact_bytes": budget, "bank_bytes": budget}]
+        pair_summary[variant, cnn_full, "small_pro"] = {
+            "reference_macro": reference_pro, "candidate_macro": reference_pro + delta, "delta": delta,
+        }
+        pair_summary[variant, cnn_full, "small_aupro"] = {
+            "reference_macro": .5, "candidate_macro": .5 + delta, "delta": delta,
+        }
+        pair_summary[variant, cnn_full, "normal_fpr"] = {
+            "paired_categories": categories, "reference_macro": .01, "candidate_macro": .01, "delta": 0.0,
+        }
+        for category in CATEGORIES["visa"][:categories]:
+            for metric in ("small_pro", "small_aupro"):
+                pair_categories.append({
+                    "variant": variant, "reference": cnn_full, "metric": metric,
+                    "category": category, "delta": delta, "delta_hist_lower": delta,
+                })
+    return lock, grouped, pair_summary, pair_categories
 
 
 def write_image(path, pixels):
@@ -284,6 +311,79 @@ class StudyChecks(unittest.TestCase):
                 row["delta"] = 0.0
         decision = _decision(lock, grouped, pair_summary, pair_categories, "holdout")
         self.assertEqual(decision["budgets"][0]["status"], "aupro_resolution_limited")
+
+    def test_t_bound_matches_hand_computation(self):
+        deltas = [0.01, 0.02, 0.03, 0.04, 0.05]
+        spread = np.std(deltas, ddof=1) / np.sqrt(len(deltas))
+        self.assertAlmostEqual(_t_lower(deltas, 0.05), 0.03 - 2.131846786 * spread, places=9)
+        self.assertIsNone(_t_lower([0.01], 0.05))
+
+    def test_fixed_sequence_stops_at_first_failure_and_minimum_is_monotone(self):
+        spec = {
+            BUDGETS[3]: ("cnn__greedy__fp16__2097152", 0.0),
+            BUDGETS[2]: ("cnn__greedy__fp16__524288", -0.10),
+            BUDGETS[1]: ("cnn__greedy__fp16__131072", 0.0),
+            BUDGETS[0]: ("cnn__greedy__fp16__32768", 0.0),
+        }
+        decision = _decision(*decision_fixture(spec), "holdout")
+        by_budget = {row["budget_bytes"]: row for row in decision["budgets"]}
+        self.assertEqual(by_budget[BUDGETS[3]]["status"], "qualifies")
+        self.assertEqual(by_budget[BUDGETS[2]]["status"], "does_not_qualify")
+        for budget in BUDGETS[:2]:
+            self.assertEqual(by_budget[budget]["status"], "not_tested_after_stop")
+            self.assertEqual(by_budget[budget]["unadjusted_status"], "qualifies")
+        self.assertEqual(decision["minimum_qualifying_budget"], BUDGETS[3])
+        self.assertEqual([row["budget_bytes"] for row in decision["budgets"]], sorted(BUDGETS))
+        external = _decision(*decision_fixture({b: (v, 0.0) for b, (v, _) in spec.items()}), "external")
+        self.assertEqual(external["minimum_qualifying_budget"], BUDGETS[0])
+
+    def test_missing_categories_and_weak_baseline_are_not_compression_failures(self):
+        spec = {BUDGETS[0]: ("cnn__greedy__fp16__32768", 0.0)}
+        sparse = _decision(*decision_fixture(spec, categories=1), "ksdd2")
+        self.assertEqual(sparse["budgets"][0]["status"], "insufficient_data")
+        weak = _decision(*decision_fixture(spec, reference_pro=0.1), "holdout")
+        self.assertEqual(weak["budgets"][0]["status"], "baseline_below_floor")
+        self.assertIsNone(weak["minimum_qualifying_budget"])
+
+    def test_ladder_references_precede_candidates_with_distinct_names(self):
+        matrix = variants("dev", SEGMENT_SUITE)
+        names = [v.name for v in matrix]
+        self.assertEqual(len(names), len(set(names)))
+        for name in ("fusion__pca_full__fp32__pca32", "fusion__pool_full__fp32__pca32",
+                     "fusion__pca_full__fp32__pca64", "fusion__pool_full__fp32__raw"):
+            self.assertIn(name, names)
+        first_candidate = next(i for i, v in enumerate(matrix) if v.budget is not None)
+        self.assertTrue(all(v.budget is None for v in matrix[:first_candidate]))
+        self.assertTrue(all(v.budget is not None for v in matrix[first_candidate:]))
+
+    def test_audit_counts_images_and_component_strata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_fixture(root, "holdout", "capsule")
+            row = category_counts(root, "capsule", "holdout")
+        self.assertEqual((row["build_images"], row["calibration_images"]), (4, 2))
+        self.assertEqual((row["test_normal_images"], row["test_defect_images"]), (1, 1))
+        self.assertEqual((row["small_components"], row["medium_components"], row["large_components"]), (1, 0, 0))
+        self.assertEqual(row["subcell_components"], 1)
+
+    def test_aupro_histogram_bounds_are_tight(self):
+        rng = np.random.default_rng(3)
+        scores = rng.normal(1.0, 0.05, size=(64, 64)).astype(np.float32)
+        mask = np.zeros(scores.shape, bool)
+        mask[10:12, 10:12] = True
+        scores[mask] += 0.2
+        normal = rng.normal(1.0, 0.05, size=(64, 64)).astype(np.float32)
+
+        def gap():
+            metrics, _ = evaluate([scores, normal], [mask, np.zeros_like(mask)],
+                                  ["defect", "normal"], 1.2, cutoff=.05)
+            return metrics["aupro_hist_upper"] - metrics["aupro_hist_lower"]
+
+        fine = gap()
+        with patch("study.metrics.PIXEL_SCORE_SHIFT", 16), patch("study.metrics.PIXEL_SCORE_BINS", 1 << 16):
+            coarse = gap()
+        self.assertLess(fine, 2e-3)
+        self.assertLess(fine * 8, coarse)
 
     def test_feature_store_records_and_aggregates_encoder_stats(self):
         import torch

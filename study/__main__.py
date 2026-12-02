@@ -8,7 +8,7 @@ from statistics import fmean, median
 from .protocol import (
     BUDGETS, CATEGORIES, EVALUATION_PHASES, MAX_FPR_INCREASE, MAX_TEST_FPR, MIN_BASELINE, MIN_GROUPS,
     NONINFERIORITY_MARGIN, PROTOTYPE_BUDGETS, PROTOTYPE_SEARCH, SEEDS, SEGMENT_SUITE, VERSION, Variant,
-    candidates, prototype_choices, search_trials, segment_choices, variants,
+    candidates, ladder_refs, prototype_choices, search_trials, segment_choices, variants,
 )
 from .trace import canonical_hash, implementation_digest, read_json, verify_run_files, write_json
 
@@ -224,9 +224,12 @@ def parse():
             sub.add_argument("--data", type=Path, required=True)
             sub.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
             sub.add_argument("--batch-size", type=int, default=4)
+            sub.add_argument("--cache", type=Path,
+                             help="Feature cache folder shared across suites (default: <out>/_cache).")
             sub.add_argument("--category", action="append")
             sub.add_argument("--seed", action="append", type=int, choices=SEEDS)
-            sub.add_argument("--variant", action="append", help="Run named variants on dev; includes their FP32 references.")
+            sub.add_argument("--variant", action="append",
+                             help="Run named variants on dev; includes their FP32 and ladder references.")
             sub.add_argument("--budget-kib", action="append", type=int,
                              choices=[b // 1024 for b in PROTOTYPE_BUDGETS],
                              help="Run part of prototype-search dev; the lock requires all budgets.")
@@ -287,6 +290,7 @@ def main():
                 raise ValueError(f"Unknown variants for {args.suite}: {sorted(unknown)}")
             models = {v.backbone for v in matrix if v.name in selected} | {"cnn"}
             selected.update(Variant(model, "full", "fp32").name for model in models)
+            selected.update(v.name for v in ladder_refs([v for v in matrix if v.name in selected]))
             matrix = [v for v in matrix if v.name in selected]
         device, environment = runtime(args.device)
         environment["batch_size"] = args.batch_size
@@ -297,7 +301,7 @@ def main():
                 environment["packages"]["faiss-cpu"] = version("faiss-cpu")
             except PackageNotFoundError as exc:
                 raise RuntimeError("Install faiss-cpu==1.16.0 before running the prototype.") from exc
-        cache = FeatureStore(args.out / "_cache", device, args.batch_size, environment)
+        cache = FeatureStore(args.cache or args.out / "_cache", device, args.batch_size, environment)
         for category in dict.fromkeys(categories):
             run_category(args.data.resolve(), args.out, phase, category,
                          tuple(dict.fromkeys(seeds)), matrix, code, cache, environment)
