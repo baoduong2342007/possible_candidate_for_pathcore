@@ -6,17 +6,21 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
+from scipy.stats import t as student_t
 
 from .metrics import PIXEL_SCORE_BINS, STRATA
 from .protocol import (
     BUDGETS,
     DEFAULT_EXPANSION,
     EVALUATION_PHASES,
+    LADDER_SELECTORS,
     MAX_FPR_INCREASE,
     MAX_TEST_FPR,
     MIN_BASELINE,
     MIN_GROUPS,
     NONINFERIORITY_MARGIN,
+    PCA_FULL,
+    POOL_FULL,
     PROJECTED_SELECTORS,
     PROTOTYPE_ABLATION_BUDGET,
     PROTOTYPE_BUDGETS,
@@ -35,6 +39,13 @@ BOOTSTRAP_DRAWS = 50_000
 BOOTSTRAP_SEED = 1734
 PRIMARY = "small_pro"
 MARGIN = -NONINFERIORITY_MARGIN
+FAMILY_ALPHA = 0.05
+POWER_GROUP_SIZES = {"holdout": 7, "external": 8, "visa": 12}
+COVERAGE_GATES = (
+    "primary_category_coverage", "fpr_category_coverage",
+    "same_backbone_category_coverage", "same_backbone_fpr_category_coverage",
+)
+FLOOR_GATES = ("reference_small_pro_floor", "same_backbone_reference_small_pro_floor")
 METRICS = (
     PRIMARY, "medium_pro", "large_pro", "pro", "small_aupro", "medium_aupro",
     "large_aupro", "aupro", "image_auroc", "image_ap", "pixel_auroc", "pixel_ap",
@@ -103,6 +114,32 @@ def _bootstrap(deltas, probabilities):
     rng = np.random.default_rng(BOOTSTRAP_SEED)
     indices = rng.integers(len(values), size=(BOOTSTRAP_DRAWS, len(values)))
     return np.quantile(values[indices].mean(axis=1), probabilities).tolist()
+
+
+def _t_lower(deltas, alpha):
+    """One-sided Student-t lower confidence bound for the mean of category deltas."""
+    values = np.asarray(deltas, dtype=np.float64)
+    if len(values) < 2:
+        return None
+    spread = values.std(ddof=1) / np.sqrt(len(values))
+    return float(values.mean() - student_t.ppf(1 - alpha, len(values) - 1) * spread)
+
+
+def _t_pvalue(deltas, margin=0.0):
+    """One-sided p-value for H0: mean delta <= margin, against mean delta > margin."""
+    values = np.asarray(deltas, dtype=np.float64)
+    if len(values) < 2:
+        return None
+    spread = values.std(ddof=1) / np.sqrt(len(values))
+    shift = values.mean() - margin
+    if spread == 0:
+        return 0.0 if shift > 0 else 1.0
+    return float(student_t.sf(shift / spread, len(values) - 1))
+
+
+def _required_mean(spread, groups, alpha=FAMILY_ALPHA):
+    """Smallest mean delta whose t lower bound clears the margin with this many categories."""
+    return MARGIN + student_t.ppf(1 - alpha, groups - 1) * spread / np.sqrt(groups)
 
 
 def _macro(records, metric):
@@ -190,7 +227,7 @@ def _transitions(pairs, variant, reference):
 
 def _paired_contrast(pair_summary, pair_categories, candidate, reference, alpha, metric=PRIMARY,
                      *, conservative=False):
-    """Extract paired primary/FPR summaries and a one-sided bootstrap lower bound."""
+    """Extract paired primary/FPR summaries and a one-sided Student-t lower bound over categories."""
     primary = pair_summary.get((candidate, reference, metric), {})
     fpr = pair_summary.get((candidate, reference, "normal_fpr"), {})
     key = "delta_hist_lower" if conservative else "delta"
@@ -198,7 +235,7 @@ def _paired_contrast(pair_summary, pair_categories, candidate, reference, alpha,
         category.get(key) for category in pair_categories
         if (category["variant"], category["reference"], category["metric"]) == (candidate, reference, metric)
     ]
-    lower = _bootstrap(deltas, [alpha])[0] if len(deltas) >= MIN_GROUPS and None not in deltas else None
+    lower = _t_lower(deltas, alpha) if len(deltas) >= MIN_GROUPS and None not in deltas else None
     return primary, fpr, deltas, lower
 
 
@@ -218,6 +255,9 @@ def _superiority_check(candidate, comparator, budget, pair_summary, pair_categor
     return {
         "budget_bytes": budget, "candidate": candidate, "comparator": comparator,
         "one_sided_alpha": alpha, "paired_categories": len(deltas),
+        "small_pro_superiority_p": (
+            _t_pvalue(deltas) if len(deltas) >= MIN_GROUPS and None not in deltas else None
+        ),
         "small_pro_delta": primary.get("delta"), "small_pro_lower_bound": lower,
         "small_aupro_delta": aupro.get("delta"), "small_aupro_lower_bound": aupro_lower,
         "normal_fpr_delta": fpr.get("delta"), "gates": gates,
@@ -234,9 +274,10 @@ def _decision(lock, grouped, pair_summary, pair_categories, phase):
     ) else BUDGETS
     if not budgets or len(set(budgets)) != len(budgets) or set(budgets) != set(required):
         raise ValueError(f"Lock budgets must match prescribed budgets {required}")
-    alpha = 0.05 / len(budgets)
+    # Fixed-sequence testing: largest cap first, each at the full one-sided alpha.
+    alpha = FAMILY_ALPHA
     results = []
-    for budget in sorted(budgets):
+    for budget in sorted(budgets, reverse=True):
         variant = lock["choices"].get(str(budget))
         row = {"budget_bytes": budget, "variant": variant}
         if variant is None:
@@ -308,11 +349,16 @@ def _decision(lock, grouped, pair_summary, pair_categories, phase):
             point_gates["same_backbone_small_aupro_noninferiority"] = (
                 own_aupro_point_lower is not None and own_aupro_point_lower >= MARGIN
             )
-        status = "does_not_qualify"
-        if all(gates.values()):
+        if not all(gates[key] for key in COVERAGE_GATES if key in gates):
+            status = "insufficient_data"
+        elif not all(gates[key] for key in FLOOR_GATES if key in gates):
+            status = "baseline_below_floor"
+        elif all(gates.values()):
             status = "qualifies"
         elif all(point_gates.values()):
             status = "aupro_resolution_limited"
+        else:
+            status = "does_not_qualify"
         row.update({
             "status": status,
             "gates": gates, "primary_paired_categories": len(deltas),
@@ -337,11 +383,25 @@ def _decision(lock, grouped, pair_summary, pair_categories, phase):
             "same_backbone_reference_normal_fpr": own_fpr.get("reference_macro"),
         })
         results.append(row)
+    # Budgets without a locked candidate are outside the tested family and do not stop the sequence.
+    stopped = False
+    for row in results:
+        if row["status"] == "no_locked_candidate":
+            continue
+        row["unadjusted_status"] = row["status"]
+        if stopped:
+            row["status"] = "not_tested_after_stop"
+        elif row["status"] != "qualifies":
+            stopped = True
+    results.sort(key=lambda row: row["budget_bytes"])
     qualified = [row["budget_bytes"] for row in results if row["status"] == "qualifies"]
     return {
         "status": "qualified_budget" if qualified else "no_qualified_budget",
-        "minimum_qualifying_budget": min(qualified) if qualified and phase == "holdout" else None,
+        "phase": phase,
+        "minimum_qualifying_budget": min(qualified) if qualified else None,
         "qualifying_locked_budgets": qualified, "one_sided_alpha": alpha,
+        "testing_procedure": "fixed_sequence_largest_budget_first",
+        "lower_bound": "one_sided_student_t_over_categories",
         "noninferiority_margin": MARGIN, "aupro_gate": "conservative_histogram_delta", "budgets": results,
     }
 
@@ -351,6 +411,13 @@ def _prototype_references(sample):
         sample["backbone"], sample["selector"], sample["encoding"], sample.get("budget"),
     )
     refs = {}
+    projection = sample.get("projection_dim")
+    if selector in LADDER_SELECTORS:
+        if selector == POOL_FULL and projection:
+            refs[Variant(backbone, PCA_FULL, "fp32", pca_dim=projection).name] = "ladder_pool"
+        return refs
+    if selector in PROJECTED_SELECTORS and budget is not None and projection is not None:
+        refs[Variant(backbone, POOL_FULL, "fp32", pca_dim=projection).name] = "ladder_selection_quantization"
     dim = sample.get("pca_dim")
     if dim is not None:
         if selector != "pca_greedy":
@@ -423,25 +490,87 @@ def _segment_contrasts(pair_summary, pair_categories):
         ("vs_segment_unmasked", Variant("fusion", SEGMENT_UNMASKED, "int8", budget, pca_dim=SEGMENT_PCA_DIM).name),
         ("vs_emeans_soft_pca64", Variant("fusion", PROTOTYPE_MAIN, "int8", budget).name),
     )
-    return {
-        label: _superiority_check(candidate, comp, budget, pair_summary, pair_categories, 0.05)
+    # Holm step-down over the four comparators, ordered by small-PRO superiority p-value.
+    screened = {
+        label: _superiority_check(candidate, comp, budget, pair_summary, pair_categories, FAMILY_ALPHA)
         for label, comp in comparators
     }
+    order = sorted(screened, key=lambda label: (
+        screened[label]["small_pro_superiority_p"] is None,
+        screened[label]["small_pro_superiority_p"] or 0.0,
+        label,
+    ))
+    results = {}
+    stopped = False
+    for rank, label in enumerate(order):
+        level = FAMILY_ALPHA / (len(order) - rank)
+        result = _superiority_check(candidate, dict(comparators)[label], budget,
+                                    pair_summary, pair_categories, level)
+        result["holm_rank"] = rank + 1
+        if stopped:
+            result["unadjusted_status"] = result["status"]
+            result["status"] = "not_tested_after_stop"
+        elif result["status"] != "supported":
+            stopped = True
+        results[label] = result
+    return {label: results[label] for label, _ in comparators}
 
 
 def _search_contrasts(lock, pair_summary, pair_categories):
     """Test whether the locked clustered candidate beats matched greedy at each budget."""
     shortlist = lock.get("shortlist", {})
     budgets = lock.get("budgets", PROTOTYPE_BUDGETS)
-    alpha = 0.05 / len(budgets)
     rows = []
-    for budget in sorted(budgets):
+    stopped = False
+    # Fixed sequence from the largest budget; budgets without both roles are not in the family.
+    for budget in sorted(budgets, reverse=True):
         selected = shortlist.get(str(budget), {})
         clustered = selected.get("clustered")
         matched = selected.get("matched_greedy")
         if clustered and matched:
-            rows.append(_superiority_check(clustered, matched, budget, pair_summary, pair_categories, alpha))
-    return rows
+            result = _superiority_check(clustered, matched, budget, pair_summary, pair_categories, FAMILY_ALPHA)
+            if stopped:
+                result["unadjusted_status"] = result["status"]
+                result["status"] = "not_tested_after_stop"
+            elif result["status"] != "supported":
+                stopped = True
+            rows.append(result)
+    return sorted(rows, key=lambda row: row["budget_bytes"])
+
+
+def _power(grouped, pair_categories):
+    """Development feasibility: spread of category deltas and the mean needed to clear the margin."""
+    by_pair = defaultdict(list)
+    for row in pair_categories:
+        if row["metric"] in (PRIMARY, "small_aupro") and row.get("delta") is not None:
+            by_pair[row["variant"], row["reference"], row["metric"]].append(row["delta"])
+    rows = []
+    for variant, records in sorted(grouped.items()):
+        sample = records[0]
+        if sample.get("budget") is None:
+            continue
+        own_full = Variant(sample["backbone"], "full", "fp32").name
+        for reference in dict.fromkeys((CNN_FULL, own_full)):
+            for metric in (PRIMARY, "small_aupro"):
+                deltas = by_pair.get((variant, reference, metric), [])
+                if len(deltas) < 2:
+                    continue
+                spread = float(np.std(deltas, ddof=1))
+                rows.append({
+                    "variant": variant, "reference": reference, "metric": metric,
+                    "budget_bytes": sample["budget"], "dev_categories": len(deltas),
+                    "dev_mean_delta": float(np.mean(deltas)), "dev_category_sd": spread,
+                    "required_mean_delta": {
+                        phase: float(_required_mean(spread, groups))
+                        for phase, groups in POWER_GROUP_SIZES.items()
+                    },
+                })
+    return {
+        "margin": MARGIN, "one_sided_alpha": FAMILY_ALPHA,
+        "note": "Mean category delta a held-out phase must reach for the Student-t lower bound "
+                "to clear the margin if its category SD equals the development SD.",
+        "rows": rows,
+    }
 
 
 def _plot(report_dir, phase, grouped, paired, choices, metric=PRIMARY):
@@ -524,13 +653,14 @@ def _write_notes(report_dir, phase, records, decision, cutoff):
         "using an exact float32 order statistic. Strict exceedance may attain a lower FPR on ties. "
         "Paired effects are candidate minus reference. "
         "The analysis averages matching seeds within each category and gives equal weight to categories. "
-        f"Each two-sided 95% interval uses {BOOTSTRAP_DRAWS:,} category bootstrap draws "
-        "when at least two categories are paired.",
+        f"Each descriptive two-sided 95% interval uses {BOOTSTRAP_DRAWS:,} category bootstrap draws "
+        "when at least two categories are paired. Decision bounds use a one-sided Student-t bound "
+        "over category deltas.",
         "",
         f"Pixel AUROC, pixel AP, and normalized AUPRO through FPR {cutoff:g} use a pooled histogram "
         f"with {PIXEL_SCORE_BINS:,} ordered float32 score bins. The AUPRO bounds in the run table "
         "cover any ordering of positive and background scores within each bin. "
-        "Small-AUPRO decisions bootstrap category deltas from candidate histogram lower bounds "
+        "Small-AUPRO decisions bound category deltas from candidate histogram lower bounds "
         "minus reference histogram upper bounds. A cap passing only with the histogram point estimate "
         "is marked aupro_resolution_limited. "
         "Image ranks and fixed-threshold decisions use exact scores. Paired component transitions count recall "
@@ -540,23 +670,26 @@ def _write_notes(report_dir, phase, records, decision, cutoff):
         lines.extend(["", "## Locked deployment candidates", ""])
         if phase == "ksdd2":
             lines.append("KolektorSDD2 is a single-domain out-of-distribution check (1 category); "
-                         "category-level bootstrap and the >=5 category decision gate are reported for completeness only.")
+                         f"the >={MIN_GROUPS} category gates report insufficient_data by design.")
         if decision["status"] == "missing_lock":
             lines.append("The development lock was missing, so deployment eligibility could not be assessed.")
-        elif phase == "holdout":
+        else:
             minimum = decision["minimum_qualifying_budget"]
             lines.append(f"The smallest qualifying tested budget was {minimum:,} bytes." if minimum is not None
                          else "No tested budget qualified.")
-        elif phase != "ksdd2":
-            lines.append("The external replication applies the same criteria to the development-locked candidates.")
+            if phase != "holdout":
+                lines.append("This replication applies the same criteria to the development-locked candidates.")
         if decision["status"] != "missing_lock":
             lines.extend([
                 "",
                 f"The decision requires paired small-component PRO and normal FPR from at least {MIN_GROUPS} categories, "
-                f"full-bank small-component PRO of at least {MIN_BASELINE:.0%}, a one-sided Bonferroni-adjusted bootstrap "
-                f"lower bound of at least {MARGIN * 100:g} percentage points for both small-PRO and threshold-free small-AUPRO "
-                f"against both full CNN and the candidate's own full backbone, "
-                f"normal FPR at most {MAX_TEST_FPR:.0%}, and an FPR increase of at most {MAX_FPR_INCREASE * 100:g} percentage point.",
+                f"full-bank small-component PRO of at least {MIN_BASELINE:.0%}, a one-sided Student-t lower bound "
+                f"(alpha {FAMILY_ALPHA:g}) of at least {MARGIN * 100:g} percentage points for both small-PRO and "
+                "threshold-free small-AUPRO against both full CNN and the candidate's own full backbone, "
+                f"normal FPR at most {MAX_TEST_FPR:.0%}, and an FPR increase of at most {MAX_FPR_INCREASE * 100:g} "
+                "percentage point. Budgets are tested in a fixed sequence from the largest; testing stops at the "
+                "first budget that does not qualify. Missing categories give insufficient_data and a full-bank "
+                "floor failure gives baseline_below_floor.",
                 "",
                 "| Budget (bytes) | Candidate | Paired categories | Δ vs CNN | Δ vs own full | Own-full LB | Δ small AUPRO | AUPRO LB | Normal FPR | Decision |",
                 "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
@@ -688,7 +821,7 @@ def report(outdir: str | Path, phase: str, records: dict | None = None) -> Path:
     _write_csv(report_dir / "paired_metrics.csv", paired, ("variant", "reference", "metric"))
     _write_csv(report_dir / "paired_categories.csv", paired_categories, ("variant", "reference", "metric", "category"))
     if any(row["selector"] in PROJECTED_SELECTORS for row in records.values()):
-        contrasts = [row for row in paired if row["reference_type"].startswith("prototype_")]
+        contrasts = [row for row in paired if row["reference_type"].startswith(("prototype_", "ladder_"))]
         _write_csv(report_dir / "prototype_contrasts.csv", contrasts,
                    ("variant", "reference", "reference_type", "metric"))
     _write_csv(report_dir / "component_transitions.csv", transitions,
@@ -706,6 +839,10 @@ def report(outdir: str | Path, phase: str, records: dict | None = None) -> Path:
         elif lock and lock.get("development_suite") == SEGMENT_SUITE:
             decision["segment_contrasts_at_256_kib"] = _segment_contrasts(lookup, paired_categories)
         (report_dir / "decision.json").write_text(json.dumps(decision, indent=2) + "\n", encoding="utf-8")
+    if phase == "dev":
+        (report_dir / "power.json").write_text(
+            json.dumps(_power(grouped, paired_categories), indent=2) + "\n", encoding="utf-8"
+        )
     _plot(report_dir, phase, grouped, paired, choices)
     _plot(report_dir, phase, grouped, paired, choices, metric="normal_fpr")
     cutoff = next(iter(records.values()))["metrics"]["aupro_cutoff"]

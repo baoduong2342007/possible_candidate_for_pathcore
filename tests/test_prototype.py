@@ -12,7 +12,7 @@ import numpy as np
 from study.__main__ import create_lock, locked_choices, valid_records
 from study.bank import Bank
 from study.protocol import CATEGORIES, GRID, PROTOTYPE_BUDGETS, PROTOTYPE_SEARCH, SEEDS, Variant
-from study.protocol import prototype_choices, search_trials, variants
+from study.protocol import prototype_choices, search_trials, variants, with_ladder
 from study.prototype import Projection, PrototypeFit, centre_support, suspicious_centers
 from study.report import report
 from study.runner import run_category
@@ -130,9 +130,9 @@ class PrototypeChecks(unittest.TestCase):
         threads = faiss.omp_get_max_threads()
         faiss.omp_set_num_threads(2)
         self.addCleanup(faiss.omp_set_num_threads, threads)
-        specs = [Variant("cnn", "full", "fp32"), Variant("cnn", "pca_greedy", "int8", 12000),
-                 Variant("cnn", "emeans_soft", "int8", 12000, pca_dim=0, expansion=2),
-                 Variant("cnn", "emeans_soft", "int8", 12000)]
+        specs = with_ladder([Variant("cnn", "full", "fp32"), Variant("cnn", "pca_greedy", "int8", 12000),
+                             Variant("cnn", "emeans_soft", "int8", 12000, pca_dim=0, expansion=2),
+                             Variant("cnn", "emeans_soft", "int8", 12000)])
         with tempfile.TemporaryDirectory() as directory:
             data = Path(directory) / "data"
             out = Path(directory) / "results"
@@ -149,10 +149,17 @@ class PrototypeChecks(unittest.TestCase):
                 self.assertEqual(raw["coverage"]["effective_expansion"], 2)
                 self.assertEqual(candidate["artifact_bytes"],
                                  candidate["bank_bytes"] + candidate["pca_bytes"])
-                self.assertNotIn("small_pro_at_full_threshold", candidate["metrics"])
+                pca_full = rows["can", 13, "cnn__pca_full__fp32__pca64"]
+                pool = rows["can", 13, "cnn__pool_full__fp32__pca64"]
+                self.assertEqual(pca_full["n_vectors"], 6 * GRID * GRID)
+                self.assertEqual(pool["n_vectors"], 6 * GRID * GRID)
+                self.assertEqual(candidate["metrics"]["reference_threshold"], pca_full["threshold"])
+                self.assertIn("small_pro_at_full_threshold", candidate["metrics"])
                 destination = report(out, "external", records=rows)
                 comparisons = (destination / "prototype_contrasts.csv").read_text(encoding="utf-8")
                 self.assertIn("prototype_coreset_only", comparisons)
+                self.assertIn("ladder_selection_quantization", comparisons)
+                self.assertIn("ladder_pool", comparisons)
                 with (out / candidate["pca_file"]).open("ab") as file:
                     file.write(b"bad")
                 with self.assertRaisesRegex(ValueError, "PCA size or digest mismatch"):

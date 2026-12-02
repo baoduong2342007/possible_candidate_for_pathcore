@@ -9,7 +9,7 @@ from time import perf_counter
 import numpy as np
 
 from .bank import fit_bank, greedy_order, row_capacity
-from .protocol import DEFAULT_EXPANSION, DEFAULT_PCA_DIM
+from .protocol import DEFAULT_EXPANSION, DEFAULT_PCA_DIM, LADDER_SELECTORS, POOL_FULL
 
 _PCA_HEADER = struct.Struct("<8sII")
 _PCA_MAGIC = b"PCPCA001"
@@ -19,6 +19,7 @@ SMALL_CLUSTER_QUANTILE = .10
 ISOLATION_QUANTILE = .90
 PENALTY = .50
 HARD_FRACTION = .01
+PROJECT_CHUNK = 65536
 
 
 def projection_bytes(input_dim, dimensions):
@@ -120,6 +121,7 @@ class PrototypeFit:
     def __init__(self, features, seed, dimensions=DEFAULT_PCA_DIM):
         start = perf_counter()
         size = int(np.prod(features.shape[:-1]))
+        self.features = features
         indexes = np.random.default_rng(seed).permutation(size)[:MAX_POOL]
         self.raw = np.ascontiguousarray(features.reshape(size, -1)[indexes], dtype=np.float32)
         self.image_ids = indexes // int(np.prod(features.shape[1:-1]))
@@ -142,6 +144,26 @@ class PrototypeFit:
         distances = faiss.knn(centers, centers, 2)[0][:, 1] if count > 1 else np.zeros(count)
         flags, single_image = suspicious_centers(patch_counts, image_counts, distances)
         return centers, patch_counts, distances, flags, single_image, fit_time
+
+    def _all_rows(self):
+        """Every build patch in the fitted space, projected in bounded chunks."""
+        rows = self.features.reshape(-1, self.features.shape[-1])
+        if self.projection is None:
+            return np.ascontiguousarray(rows, dtype=np.float32)
+        out = np.empty((len(rows), self.projection.basis.shape[1]), dtype=np.float32)
+        for start in range(0, len(rows), PROJECT_CHUNK):
+            chunk = np.asarray(rows[start:start + PROJECT_CHUNK], dtype=np.float32)
+            out[start:start + len(chunk)] = self.projection.transform(chunk)
+        return out
+
+    def fit_reference(self, selector):
+        """Unbudgeted FP32 ladder reference: the projected pool or every projected build patch."""
+        if selector not in LADDER_SELECTORS:
+            raise ValueError(f"Unknown ladder reference {selector!r}")
+        rows = self.projected if selector == POOL_FULL else self._all_rows()
+        bank = fit_bank(rows, "full", "fp32", None, self.seed)
+        return bank, {"build_patch_pool": len(self.projected), "reference_rows": len(rows),
+                      "pca_fit_project_s": self.pca_fit_project_s}
 
     def fit(self, selector, encoding, budget, expansion=DEFAULT_EXPANSION):
         bank_budget = budget - (self.projection.nbytes if self.projection else 0)

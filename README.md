@@ -1,8 +1,18 @@
 # Nén bộ nhớ tham chiếu cho định vị lỗi công nghiệp
 
-**Câu hỏi nghiên cứu 1 (Ngưỡng nén & tổng quát hóa sang sản phẩm mới).** Có thể giảm dung lượng memory bank xuống mức trần nào (`64, 128, 256, 512 KiB`) mà vẫn duy trì khả năng định vị vùng lỗi nhỏ (`small_pro` tại 1% FPR hiệu chuẩn và `small_aupro` không giảm quá 3 điểm phần trăm so với bản `full FP32` cùng backbone, `normal_fpr <= 2%`) trên các **nhóm sản phẩm giữ lại** (chỉ dùng ảnh bình thường của từng sản phẩm để dựng bank và hiệu chuẩn ngưỡng, còn toàn bộ thuật toán và siêu tham số đã khóa cứng từ 8 nhóm phát triển `dev` của MVTec AD — không dùng ảnh của các nhóm mới này để phát triển hay chọn cấu hình)?
+**Câu hỏi nghiên cứu.** Khi bộ nhớ tham chiếu riêng cho mỗi sản phẩm bị giới hạn theo byte, cần tối thiểu bao nhiêu bộ nhớ để khả năng phát hiện và định vị lỗi nhỏ trên sản phẩm mới không kém đáng kể so với khi dùng toàn bộ bộ nhớ?
 
-**Câu hỏi nghiên cứu 2 (Hiệu quả của mô hình đề xuất `PCA → e-means → coreset`).** Dưới cùng tổng trần byte thực (tính cả tham số PCA và metadata), việc kết hợp `WRN50-2 + DINOv2-S/14` (`fusion`) → chiếu `PCA` → gom cụm `e-means` → chọn coreset giảm trọng số các tâm cô lập chỉ có 1 ảnh chuẩn hỗ trợ (`emeans_soft`) → lượng tử hóa `INT8` có giữ được định vị lỗi nhỏ tốt hơn `pca_greedy` trực tiếp không, và vai trò riêng của từng thành phần (`2^2 − 1` tổ hợp backbone, PCA, gom cụm, lọc lặp lại theo ảnh, lượng tử `FP16/INT8/INT4`) là gì?
+- **Bộ nhớ riêng cho mỗi sản phẩm** là tổng byte tệp đã lưu của bank cùng PCA, scale và metadata (`artifact_bytes`). Encoder dùng chung giữa các sản phẩm được báo riêng.
+- **Không kém đáng kể** được so với bản `full FP32` (toàn bộ patch `build`) của chính sản phẩm đó. Biên, độ đo và điểm vận hành cụ thể nằm trong [giao thức](docs/protocol.md#hiệu-chuẩn-chỉ-số-và-quy-tắc-kết-luận).
+- **Sản phẩm mới** là các nhóm không tham gia phát triển. Mỗi nhóm chỉ dùng ảnh bình thường của chính nó để dựng bank và hiệu chuẩn ngưỡng, còn thuật toán và siêu tham số đã khóa từ 8 nhóm `dev` của MVTec AD.
+
+**Câu hỏi phụ.**
+
+1. **Đường suy giảm.** Khi giảm dần bộ nhớ, chất lượng ở lỗi nhỏ giảm theo dạng nào, và lỗi nhỏ có bị ảnh hưởng sớm hoặc nặng hơn lỗi vừa và lớn không?
+2. **Độ ổn định giữa các sản phẩm.** Mức bộ nhớ tìm được có đúng với phần lớn sản phẩm mới, hay chỉ đúng khi lấy trung bình?
+3. **Cách chọn mẫu.** Ở cùng mức bộ nhớ, cách chọn và nén mẫu nào giữ lỗi nhỏ tốt hơn? Các cách được so gồm greedy trực tiếp (`pca_greedy`), gom cụm `e-means` rồi chọn coreset có giảm trọng số tâm chỉ có 1 ảnh hỗ trợ (`emeans_soft`), bank đoạn biến thiên (`segment_hybrid`) và ứng viên gốc `centroid+coreset`, cùng các lựa chọn backbone, PCA và lượng tử.
+
+Suite `prototype-search` trả lời câu hỏi chính và câu hỏi phụ 1–2. Suite `prototype` và `segment` trả lời câu hỏi phụ 3.
 
 Gói `study/` khóa cấu hình từ `dev` (8 nhóm MVTec AD) rồi kiểm chứng trên bốn pha giữ lại gồm `holdout` (7 nhóm MVTec AD), `external` (8 nhóm MVTec AD 2 `test_public`), `visa` (12 nhóm VisA) và `ksdd2` (1 miền bề mặt KolektorSDD2). `centroid+coreset/` chứa ứng viên gốc của repo. `frontier/` chứa adapter chấm đối chứng ngoài, gồm Dinomaly2-B single-class trên VisA. Giao thức v2 đã được kiểm bằng test offline. Benchmark ảnh thật trên GPU đang chờ chạy.
 
@@ -58,11 +68,11 @@ Mọi pha đều kiểm tra mã băm SHA-256 nội dung để đảm bảo khôn
   - `segment` (`16` cấu hình/nhóm/seed ở `64, 128, 256, 512 KiB`): gồm `cnn__full__fp32`, `fusion__full__fp32`, ba cấu hình `PCA32 + INT8` (`pca_greedy`, `emeans_soft`, `segment_hybrid`) tại cả 4 trần, cùng hai đối chứng tại `256 KiB` là `segment_unmasked` (`PCA32`) và `emeans_soft` (`PCA64`). Khóa cứng `segment_hybrid` ở cả 4 trần để xác nhận trên `holdout`, `external`, `visa`, `ksdd2`.
 - **Khóa giao thức (`lock.json`):** `python -m study lock` kiểm toàn vẹn tệp, SHA-256 mã nguồn (`implementation_digest`) và kết quả `dev`; các pha `holdout`, `external`, `visa`, `ksdd2` chỉ chạy khi khớp khóa.
 - Chấm đối chứng ngoài trên cùng `calibration`, `test` và mask gốc. FAISS PQ (MoViAD `ProductQuantizer`, 8 subspaces, FAISS PQ ADC 1-NN) tính cả index và PCA vào trần. Đối chứng chất lượng hệ thống gồm PatchCore full-frame, SuperADD, RoBiS, ISVL++ trên AD 2 và Dinomaly2-B single-class trên VisA. [Lệnh chạy và ma trận theo tập](frontier/README.md)
-- **Quy tắc kết luận (`decision.json`):** Hiệu chuẩn ngưỡng `1%` FPR trên `calibration`; `small_pro` tính trên thành phần liên thông 8 hướng diện tích `<= 0,1%` ảnh gốc; đạt trần khi `artifact_bytes <= budget`, `>= 5` nhóm ghép cặp, `full small_pro >= 20%`, cận dưới bootstrap 50.000 mẫu cấp nhóm (Bonferroni `0,05/4`) của cả `small_pro` và `small_aupro` `>= -3` điểm phần trăm so với **cả `cnn__full__fp32` lẫn `full FP32` cùng backbone**, và `normal_fpr <= 2%` (tăng `<= +1` điểm phần trăm). Gate small-AUPRO dùng delta bảo thủ từ cận histogram.
+- **Quy tắc kết luận (`decision.json`):** Hiệu chuẩn ngưỡng `1%` FPR trên `calibration`; `small_pro` tính trên thành phần liên thông 8 hướng diện tích `<= 0,1%` ảnh gốc; đạt trần khi `artifact_bytes <= budget`, `>= 5` nhóm ghép cặp, `full small_pro >= 20%`, cận dưới Student-t một phía cấp nhóm (`α = 0,05`, kiểm các trần theo thứ tự cố định từ lớn đến nhỏ và dừng ở trần đầu tiên không đạt) của cả `small_pro` và `small_aupro` `>= -3` điểm phần trăm so với **cả `cnn__full__fp32` lẫn `full FP32` cùng backbone**, và `normal_fpr <= 2%` (tăng `<= +1` điểm phần trăm). Gate small-AUPRO dùng delta bảo thủ từ cận histogram.
 
 ## Cài đặt trên máy chạy
 
-Giải nén bản bàn giao rồi mở terminal tại thư mục chứa README. Dùng Python 3.12. Ví dụ dưới đây dùng GPU NVIDIA với driver tương thích CUDA 12.6. Khi kiểm offline trên CPU, đổi chỉ mục wheel từ `cu126` thành `cpu`.
+Giải nén bản bàn giao rồi mở terminal tại thư mục chứa README. Dùng Python 3.12. Ví dụ dưới đây dùng GPU NVIDIA với driver tương thích CUDA 12.6. GPU RTX 50 series (Blackwell) cần wheel `cu128` thay cho `cu126`, cùng phiên bản torch. Khi kiểm offline trên CPU, đổi chỉ mục wheel thành `cpu`.
 
 **Windows PowerShell**
 
@@ -87,6 +97,8 @@ python -m unittest discover -s tests
 
 Các lệnh tiếp theo dùng `python` của môi trường trên. Trên PowerShell, thay `python` bằng `.\.venv\Scripts\python.exe` nếu venv chưa kích hoạt. Trước lượt GPU, chạy `python -c "import torch; print(torch.__version__, torch.cuda.is_available())"`. Kết quả cần có `True`.
 
+Mỗi suite mặc định lưu cache đặc trưng trong `<out>/_cache`. Thêm `--cache <thư mục>` vào `python -m study run` để các suite dùng chung một cache; chữ ký cache gồm môi trường và batch size nên dùng chung an toàn. Trước khi khóa, `python -m study.audit --phase dev --data data/mvtec_ad` ghi `results/audit/dev.csv` gồm số ảnh và số vùng small/medium/large theo nhóm, chỉ đọc từ mask.
+
 Tải dữ liệu từ chủ sở hữu và giải nén sao cho tồn tại các thư mục sau.
 
 | Pha | Vị trí ví dụ | Bố cục cần có |
@@ -106,7 +118,7 @@ CNN và DINOv2 tải trọng số ở lần đầu. Đặt cache và output trê
 python -m study run --phase dev --suite prototype --data data/mvtec_ad --device cuda --category bottle --seed 13 --out results/pilot-v2 --variant fusion__pca_greedy__int8__262144 --variant fusion__emeans_soft__int8__262144 --variant fusion__emeans_soft_count__int8__262144
 ```
 
-**2. Chạy đủ `dev` và khóa cả hai phép thử trước khi chấm `holdout`.** `prototype-search` trả lời RQ1 trên 4 trần byte. `prototype` trả lời RQ2 với cặp cố định ở 256 KiB. Chọn batch size phù hợp trong pilot, rồi dùng cùng môi trường và batch size trong từng ma trận. Có thể chia lượt theo `--category` hoặc `--seed`. Mỗi thư mục nhóm dùng một tiến trình tại một thời điểm. Dùng thư mục output mới nếu đang có kết quả từ giao thức cũ.
+**2. Chạy đủ `dev` và khóa cả hai phép thử trước khi chấm `holdout`.** `prototype-search` trả lời câu hỏi chính trên 4 trần byte. `prototype` trả lời câu hỏi phụ 3 với cặp cố định ở 256 KiB. Chọn batch size phù hợp trong pilot, rồi dùng cùng môi trường và batch size trong từng ma trận. Có thể chia lượt theo `--category` hoặc `--seed`. Mỗi thư mục nhóm dùng một tiến trình tại một thời điểm. Dùng thư mục output mới nếu đang có kết quả từ giao thức cũ.
 
 ```bash
 python -m study plan --phase dev --suite prototype-search
@@ -163,6 +175,6 @@ python -m study verify --phase external --suite prototype-search
 python -m study verify --phase holdout --suite segment
 ```
 
-`report` kiểm artifact như `verify` trước khi xuất báo cáo. Giữ `lock.json`, JSON từng lượt, CSV, hình PNG và `decision.json`. RQ1 nằm trong `results/bank-prototype-search/holdout/report/decision.json`. RQ2 nằm trong khóa `prototype_vs_pca_greedy_at_256_kib` ở `results/bank-prototype/holdout/report/decision.json`. Với `--suite segment`, kiểm tra kết quả giữ trần và khóa `segment_contrasts_at_256_kib` (so `segment_hybrid` với `pca_greedy`, `emeans_soft` và `segment_unmasked`) trong `results/bank-segment/holdout/report/decision.json` và `prototype_contrasts.csv`. Trạng thái `aupro_resolution_limited` cho biết dữ liệu histogram chưa đủ để xác nhận trần theo cận bảo thủ. Đọc báo cáo tập ngoài riêng. [Hướng dẫn đọc từng tệp](docs/protocol.md#đọc-kết-quả-và-vẽ-hình) · [Đối chứng ngoài](frontier/README.md)
+`report` kiểm artifact như `verify` trước khi xuất báo cáo. Giữ `lock.json`, JSON từng lượt, CSV, hình PNG và `decision.json`. Câu hỏi chính nằm trong `results/bank-prototype-search/holdout/report/decision.json`. Câu hỏi phụ 3 nằm trong khóa `prototype_vs_pca_greedy_at_256_kib` ở `results/bank-prototype/holdout/report/decision.json`. Với `--suite segment`, kiểm tra kết quả giữ trần và khóa `segment_contrasts_at_256_kib` (so `segment_hybrid` với `pca_greedy`, `emeans_soft` và `segment_unmasked`) trong `results/bank-segment/holdout/report/decision.json` và `prototype_contrasts.csv`. Trạng thái `aupro_resolution_limited` cho biết dữ liệu histogram chưa đủ để xác nhận trần theo cận bảo thủ. Đọc báo cáo tập ngoài riêng. [Hướng dẫn đọc từng tệp](docs/protocol.md#đọc-kết-quả-và-vẽ-hình) · [Đối chứng ngoài](frontier/README.md)
 
 Thư mục dữ liệu và kết quả được bỏ qua bởi Git. Phần bàn giao công khai chứa mã và tài liệu. Hình ví dụ được tạo cục bộ từ ảnh benchmark và cần xử lý theo điều khoản của bộ dữ liệu trước khi công bố.

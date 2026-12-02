@@ -16,7 +16,10 @@ from .bank import Bank, fit_bank
 from .data import digest, image_shape, native_mask, normal_splits, test_split
 from .features import FeatureStore, capture_samples, fuse
 from .metrics import calibration, evaluate
-from .protocol import AUPRO_CUTOFF, BUDGETS, GRID, SEGMENT_SELECTORS, SEGMENT_UNMASKED, SMALL_AREA, TARGET_FPR
+from .protocol import (
+    AUPRO_CUTOFF, BUDGETS, GRID, LADDER_SELECTORS, PCA_FULL, SEGMENT_SELECTORS, SEGMENT_UNMASKED,
+    SMALL_AREA, TARGET_FPR,
+)
 from .trace import canonical_hash, read_json, verify_run_files, write_json
 
 LEGACY = {
@@ -168,6 +171,10 @@ def mechanism(grids, full_grids):
     }
 
 
+def _pca_reference_key(backbone, dim, seed):
+    return f"{backbone}.pca{dim}.seed{seed}.threshold"
+
+
 def run_category(root, out, phase, category, seeds, variants, run_id, store, environment):
     samples, signatures = normal_splits(root, category, phase)
     normal_sources = {s: capture_samples(group) for s, group in samples.items()}
@@ -230,6 +237,10 @@ def run_category(root, out, phase, category, seeds, variants, run_id, store, env
                     print(f"Rebuilding incomplete result {name}: {exc}", flush=True)
                     existing = None
                     rebuild = True
+                if existing and variant.selector == PCA_FULL:
+                    full_cache[_pca_reference_key(variant.backbone, variant.projection_dim, seed)] = (
+                        existing["threshold"]
+                    )
                 if existing and (variant.selector != "full" or name in full_records
                                  or variant.encoding != "fp32"):
                     continue
@@ -280,7 +291,11 @@ def run_category(root, out, phase, category, seeds, variants, run_id, store, env
                         prototype_fits.popitem(last=False)
                 prototype_fits.move_to_end(key)
                 fit = prototype_fits[key]
-                if is_segment:
+                if variant.selector in LADDER_SELECTORS:
+                    bank, diagnostics = fit.fit_reference(variant.selector)
+                    bank.save(bank_path)
+                    model = Bank.load(bank_path)
+                elif is_segment:
                     from .segment import SegmentBank
 
                     bank, diagnostics = fit.fit(
@@ -340,7 +355,15 @@ def run_category(root, out, phase, category, seeds, variants, run_id, store, env
             if active_full:
                 full_cache[f"{active_full}.grids"] = cal_grids
                 full_cache[f"{active_full}.threshold"] = threshold
-            full_threshold = None if projection_dim else full_cache[f"{variant.backbone}.threshold"]
+            if variant.selector == PCA_FULL:
+                full_cache[_pca_reference_key(variant.backbone, projection_dim, seed)] = threshold
+            if not projection_dim:
+                full_threshold = full_cache[f"{variant.backbone}.threshold"]
+            elif variant.selector in SEGMENT_SELECTORS or variant.selector == PCA_FULL:
+                # Segment banks fit their own PCA on a probe-held-out core, so no shared scale exists.
+                full_threshold = None
+            else:
+                full_threshold = full_cache.get(_pca_reference_key(variant.backbone, projection_dim, seed))
             bank_sha = digest(bank_path)
             normal_record = {
                 "run_id": run_id, "variant": name, "seed": seed, "threshold": threshold,

@@ -24,12 +24,15 @@ SEGMENT_UNMASKED = "segment_unmasked"
 SEGMENT_SUITE = "segment"
 SEGMENT_PCA_DIM = 32
 SEGMENT_SELECTORS = {SEGMENT_MAIN, SEGMENT_UNMASKED}
+PCA_FULL = "pca_full"
+POOL_FULL = "pool_full"
+LADDER_SELECTORS = {PCA_FULL, POOL_FULL}
 EMBEDDING_DIM = 384
 DEFAULT_PCA_DIM = 64
 DEFAULT_EXPANSION = 4
 PROJECTED_SELECTORS = {
     "pca_greedy", "emeans_only", "emeans_greedy", "emeans_hard", "emeans_soft_count",
-    PROTOTYPE_MAIN, "lloyd_greedy", "emeans_late", *SEGMENT_SELECTORS,
+    PROTOTYPE_MAIN, "lloyd_greedy", "emeans_late", *SEGMENT_SELECTORS, *LADDER_SELECTORS,
 }
 REPRESENTATIONS = ("cnn", "vit", "fusion")
 ENCODINGS = ("fp32", "fp16", "int8", "int4")
@@ -45,7 +48,7 @@ MIN_BASELINE = 0.20
 NONINFERIORITY_MARGIN = 0.03
 MAX_TEST_FPR = 0.02
 MAX_FPR_INCREASE = 0.01
-VERSION = 2
+VERSION = 3
 
 
 @dataclass(frozen=True)
@@ -76,6 +79,8 @@ class Variant:
             return base
         if self.rows is not None:
             return f"{base}__rows{self.rows}"
+        if self.pca_dim is not None:
+            base += f"__pca{self.pca_dim}" if self.pca_dim else "__raw"
         return base
 
 
@@ -180,6 +185,33 @@ def search_trials():
     return sorted(trials, key=lambda v: (v.backbone, v.pca_dim, v.budget, v.encoding, v.name))
 
 
+def ladder_refs(matrix):
+    """Unbudgeted FP32 references that split compression loss into PCA, pool, and selection parts.
+
+    For every projected backbone and PCA width in the matrix: all build patches projected
+    (``pca_full``) and the seeded 32,768-patch pool projected (``pool_full``). Each projected
+    backbone also gets the raw pool (``pool_full`` with ``pca_dim=0``).
+    """
+    refs = {}
+    for v in matrix:
+        if v.selector not in PROJECTED_SELECTORS or v.selector in LADDER_SELECTORS or v.budget is None:
+            continue
+        if v.projection_dim:
+            for selector in (PCA_FULL, POOL_FULL):
+                ref = Variant(v.backbone, selector, "fp32", pca_dim=v.projection_dim)
+                refs[ref.name] = ref
+        raw = Variant(v.backbone, POOL_FULL, "fp32", pca_dim=0)
+        refs[raw.name] = raw
+    return sorted(refs.values(), key=lambda v: (v.backbone, v.pca_dim, v.selector))
+
+
+def with_ladder(matrix):
+    """Order full references, then ladder references, then candidates."""
+    fulls = [v for v in matrix if v.selector == "full"]
+    rest = [v for v in matrix if v.selector != "full"]
+    return fulls + ladder_refs(matrix) + rest
+
+
 def variants(phase, suite, choices=None):
     if suite == PROTOTYPE_SEARCH:
         refs = [Variant(backbone, "full", "fp32") for backbone in REPRESENTATIONS]
@@ -188,11 +220,11 @@ def variants(phase, suite, choices=None):
             trials = [v for v in trials if v.name in choices]
             active = {v.backbone for v in trials} | {"cnn"}
             refs = [v for v in refs if v.backbone in active]
-        return refs + trials
+        return with_ladder(refs + trials)
     if suite == "prototype":
-        return prototype_variants(phase)
+        return with_ladder(prototype_variants(phase))
     if suite == SEGMENT_SUITE:
-        return segment_variants(phase)
+        return with_ladder(segment_variants(phase))
     base = Variant("cnn", "full", "fp32")
     if phase in EVALUATION_PHASES or suite == "locked":
         locked = set(choices.values())
